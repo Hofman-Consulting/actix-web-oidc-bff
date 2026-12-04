@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-04
+
 ### Security
 
 - **`actix-web` requirement raised `"4.19"` → `"4.20"`.** The lockfile moves
@@ -419,7 +421,8 @@ reach the browser.
 - Configuration from `OIDC_*` environment variables via
   `OidcBffConfig::from_env`.
 
-[Unreleased]: https://github.com/Hofman-Consulting/actix-web-oidc-bff/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/Hofman-Consulting/actix-web-oidc-bff/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/Hofman-Consulting/actix-web-oidc-bff/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Hofman-Consulting/actix-web-oidc-bff/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Hofman-Consulting/actix-web-oidc-bff/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Hofman-Consulting/actix-web-oidc-bff/compare/v0.4.0...v0.4.1
