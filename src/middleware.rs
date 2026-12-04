@@ -35,8 +35,9 @@ use crate::config::OidcBffConfig;
 /// profiles. `actix-session`'s `load()` runs unconditionally for every request
 /// carrying a session cookie regardless of policy (it is what makes the
 /// session available at all), so the numbers below are the *additional* cost
-/// each mode adds on top of that baseline read (verified against the vendored
-/// actix-session 0.10.1 `SessionMiddleware` implementation):
+/// each mode adds on top of that baseline read (verified against the
+/// actix-session 0.10.1 `SessionMiddleware` implementation; 0.11.0, the
+/// version in use, lists no middleware behaviour changes in its changelog):
 ///
 /// - **[`crate::config::SessionExpiry::Fixed`] (the default)**: the TTL is an
 ///   **absolute expiry from login**. It is only reset when the session state

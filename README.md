@@ -766,6 +766,19 @@ Under `SessionExpiry::Sliding`, `DbSessionStore::with_touch_coalesce_secs`
   reused its SSO session fails the login instead of producing one that only
   looks fresh. See [Requiring a verified fresh
   authentication](#requiring-a-verified-fresh-authentication).
+- **Don't serve requests on a thread that called `fork()`.** `cargo deny` /
+  `cargo audit` will report RUSTSEC-2026-0594 (`cookie` < 0.18.3, pulled in by
+  `actix-web` 4.x with no fixed release reachable): private-cookie nonces can
+  repeat across `fork()`. A standard `HttpServer` deployment is **not**
+  affected — actix-server handles every request on worker threads it spawns
+  itself, and only cookies sealed on the forking thread are at risk. This
+  holds for pre-fork setups too, as long as each process starts its own
+  `HttpServer` (and generates any ephemeral session key) after the fork. The
+  same rule protects session-id and `state`/nonce/PKCE generation, which use
+  thread-local RNGs that are not fork-safe either. If you ever served requests
+  on a forking thread, rotate the session key. Impact would be critical with
+  `CookieSessionStore` (the encrypted cookie *is* the session) and negligible
+  with `DbSessionStore` (the cookie only carries a random id).
 
 ## Releasing
 

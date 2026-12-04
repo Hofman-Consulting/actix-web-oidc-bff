@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **`actix-web` requirement raised `"4.19"` → `"4.20"`.** The lockfile moves
+  `actix-web` 4.19.0 → 4.20.0, `actix-http` 3.21.0 → 3.22.2 (RUSTSEC-2026-0552,
+  -0553, -0554), `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592) and
+  `curve25519-dalek` 5.0.0 → 5.1.0 (RUSTSEC-2026-0620). actix-web 4.20 still
+  accepts `actix-http` 3.21.0, so run `cargo update -p actix-http` if your
+  lockfile pins it. MSRV unchanged (1.89).
+- **RUSTSEC-2026-0594 (`cookie` 0.16, private-cookie nonce reuse across
+  `fork()`) is ignored**, not fixed: no `actix-web` 4.x release uses a patched
+  `cookie`. Not exploitable under a standard `HttpServer` deployment; see the
+  new "Don't serve requests on a thread that called `fork()`" item in the
+  README's Security notes. RUSTSEC-2026-0543 (`chrono` unmaintained, no
+  vulnerability) is ignored too.
+
 ## [0.5.1] - 2026-11-10
 
 ### Security
