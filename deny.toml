@@ -38,11 +38,13 @@ yanked = "deny"
 
 # Every entry needs a justification and a re-evaluation trigger. The sibling
 # paykit repo's copy of this file says "empty is the desired steady state" for
-# this list. This repo deliberately ships it non-empty: every entry is a
-# transitive dependency with no fixed release this crate can reach (`rsa` via
-# `openidconnect`, `h2` via `actix-http`). Each one is
-# tolerated only on a documented argument that the vulnerable path is not
-# exercised, and each lists the change that would invalidate that argument.
+# this list. This repo deliberately ships it non-empty: every entry has no fixed
+# release this crate can reach (`rsa` via `openidconnect`, `h2` via
+# `actix-http`, `cookie` via `actix-web`, `chrono` via `openidconnect`/`oauth2`
+# as well as directly). Each one is tolerated only on a documented argument —
+# either the vulnerability is not exploitable in how this crate runs, or the
+# advisory is informational (unmaintained) with no known vulnerability — and
+# each lists the change that would invalidate that argument.
 #
 # The structured `{ id, reason }` form is used rather than a bare advisory-ID
 # string so the justification lives in the tool's own output, not just in a
@@ -75,8 +77,8 @@ queued length overflows. Rated low severity upstream.
 
 There is no version to upgrade to. The fix ships only in h2 0.4.16; 0.3.27 is
 the newest release on the 0.3 line and carries no backport. `h2` is pulled in
-by `actix-http`. The lockfile is on actix-http 3.21.0, which as of 2026-11-09
-(the newest release) still declares `h2 ^0.3.27`. `http2` is one of
+by `actix-http`. The lockfile is on actix-http 3.22.2, which as of 2026-12-04
+still depends on h2 0.3. `http2` is one of
 actix-web's *default* features, so the whole actix-web 4.x line sits on the
 unpatched h2 line and `cargo update` cannot move it.
 
@@ -100,6 +102,64 @@ features are additive across the dependency graph — any consumer enabling
 `http2` gets the vulnerable code back. That would silence the signal here
 without protecting a single real deployment, which is worse than carrying a
 documented ignore.
+""" },
+    { id = "RUSTSEC-2026-0594", reason = """
+cookie < 0.18.3 draws AES-GCM nonces for private (encrypted) cookies from
+`rand::thread_rng()`, whose buffer survives `fork()`. Parent and child then
+seal their first private cookies with the same nonces, which leaks plaintext
+XORs and the GHASH key (forgery).
+
+This crate is on the vulnerable path in principle: actix-session's default
+`CookieContentSecurity::Private` seals the session cookie with `PrivateJar`,
+and `session_middleware()` keeps that default. No fixed release is reachable:
+the fix is in cookie 0.18.3, but actix-web 4.20.0 (newest as of 2026-12-04)
+still depends on cookie 0.16, so `cargo update` cannot move it.
+
+Not exploitable here, because of thread-locality (advisory condition 3):
+only private cookies sealed *on the thread that called fork()* repeat nonces;
+cookies sealed on threads created after the fork are safe. actix-server serves
+every request on worker threads it spawns at `HttpServer` start
+(actix-server 2.10.0 `worker.rs`), so `SessionMiddleware` never seals on a
+forking thread — including pre-fork deployments that start `HttpServer` in
+each child. Condition 2 (RNG used before the fork) is easy to meet:
+`generate_ephemeral_session_key()` calls `Key::generate()` on rand 0.8's
+`thread_rng`. It is harmless only because condition 3 fails.
+
+Impact if the premise breaks: critical with `CookieSessionStore` (the sealed
+value is the whole session state, so known plaintext + the GHASH key lets an
+attacker forge any session, e.g. another user's `sub`); negligible with
+`DbSessionStore` (the sealed value is a random session id). Consumers see
+this advisory without this file (deny.toml is not published); README
+"Security notes" carries the consumer-facing version.
+
+Re-evaluate:
+  - when actix-web / actix-session move to cookie >= 0.18.3 — drop this entry
+    and upgrade. `actix_web::cookie::Key` is in this crate's public API
+    (`session_key(..)`), so this likely arrives with actix-web 5 and is a
+    breaking change for consumers, as with h2. The advisory patches only
+    >= 0.18.3; there is no 0.16 backport to watch for; OR
+  - if actix-server ever serves requests on the thread that started it (e.g.
+    a single-threaded / in-place worker mode); OR
+  - if this crate ever seals private cookies outside `SessionMiddleware`
+    (its own `PrivateJar` use in a handler or at startup).
+""" },
+    { id = "RUSTSEC-2026-0543", reason = """
+chrono is flagged unmaintained; there is no fixed version, only migration
+targets (jiff, time). This is a maintenance signal, not a known
+vulnerability. chrono is a direct dependency, and also a transitive one via
+oauth2 5.0.0 and openidconnect 4.1.0 (newest releases as of 2026-12-04), so
+migrating this crate alone would not clear the advisory.
+
+Migrating is also not internal-only: `chrono::DateTime<Utc>` is in this
+crate's public `SessionRepository` API (`SessionRecord::expires_at`,
+`touch`), and openidconnect's `auth_time()` returns chrono types. Dropping
+chrono is a semver-breaking change for consumers.
+
+Re-evaluate:
+  - when openidconnect/oauth2 drop chrono — then migrate this crate (a
+    breaking release) to `time` or `jiff` and drop this entry. A future
+    chrono *vulnerability* advisory needs no trigger here: it has its own ID
+    and fails CI on its own.
 """ },
 ]
 
