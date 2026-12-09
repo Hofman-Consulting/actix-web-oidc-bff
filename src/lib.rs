@@ -10,8 +10,11 @@
 //! - [`configure`] / [`configure_app_data`] — register the `/auth/*` routes and
 //!   shared state on an `actix-web` `ServiceConfig`.
 //! - [`Auth`] — a `FromRequest` extractor that yields the authenticated subject.
-//! - [`session_middleware`] — builds a hardened `SessionMiddleware` (cookie
-//!   flags + TTL) from the config; wrap your `App` with it.
+//! - [`db_session_middleware`] / [`session_middleware`] — build a hardened
+//!   `SessionMiddleware` (cookie flags + TTL) from the config; wrap your `App`
+//!   with one. Use `db_session_middleware` with [`DbSessionStore`] (signed
+//!   cookie carrying an opaque id) and `session_middleware` with any other
+//!   store, e.g. `actix-session`'s cookie store (encrypted cookie).
 //! - [`SessionRepository`] + [`DbSessionStore`] — bring-your-own persistent
 //!   session storage so sessions are revocable (alternatively, use
 //!   `actix-session`'s built-in cookie store).
@@ -31,7 +34,8 @@ pub mod error;
 pub mod extractor;
 /// The `/auth/*` route handlers (`login`, `callback`, `logout`, `me`).
 pub mod handlers;
-/// Hardened `SessionMiddleware` construction: [`session_middleware`].
+/// Hardened `SessionMiddleware` construction: [`db_session_middleware`] and
+/// [`session_middleware`].
 pub mod middleware;
 /// OIDC discovery and client caching: [`OidcRp`] and [`DiscoveryError`].
 pub mod oidc;
@@ -42,12 +46,15 @@ pub(crate) mod session_state;
 /// Bring-your-own persistent session storage: [`SessionRepository`] and
 /// [`DbSessionStore`].
 pub mod store;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 /// The `actix-session` this crate is built against, re-exported so consumers
 /// do not have to declare it themselves.
 ///
 /// `SessionStore`, `SessionMiddleware` and `TtlExtensionPolicy` appear in this
-/// crate's public API ([`session_middleware`], [`DbSessionStore`]), which makes
+/// crate's public API ([`session_middleware`], [`db_session_middleware`],
+/// [`DbSessionStore`]), which makes
 /// `actix-session` a *public dependency*: a consumer who declares their own
 /// semver-incompatible version gets two copies of those types in the graph,
 /// and passing a store built from one into an API expecting the other fails to
@@ -55,6 +62,10 @@ pub mod store;
 /// SessionStore`. Going through this re-export makes that impossible, and means
 /// a future `actix-session` bump here only breaks consumers who actually touch
 /// something that changed upstream — rather than all of them, unconditionally.
+///
+/// Building `SessionMiddleware` yourself through this re-export bypasses the
+/// hardening [`session_middleware`] / [`db_session_middleware`] apply, including
+/// the guarantee that a cookie carrying session state is never merely signed.
 pub use actix_session;
 pub use config::{
     ConfigError, OidcBffConfig, OidcBffConfigBuilder, SessionExpiry, SessionExpiryParseError,
@@ -63,7 +74,7 @@ pub use csrf::ensure_same_origin;
 pub use error::BffError;
 pub use extractor::Auth;
 pub use handlers::login::{login_route, validate_return_to, AuthParamError, ExtraAuthParams};
-pub use middleware::session_middleware;
+pub use middleware::{db_session_middleware, session_middleware};
 pub use oidc::{DiscoveryError, OidcRp};
 pub use param_names::MAX_PARAM_NAME_LEN;
 pub use routes::{configure, configure_app_data};

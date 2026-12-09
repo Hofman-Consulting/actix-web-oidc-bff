@@ -61,9 +61,12 @@ holds, since `SessionMiddleware`'s config is not inspectable.
   the `new()` footgun but loses per-store tuning and diverges from actix's
   shape). The `new()` footgun stays documented; docs and examples use
   `from_config`/`from_arc_with_config`.
-- Pinned by a `compile_fail,E0308` doctest (a bare `compile_fail` passes on
-  any error, including "function not found") plus a compiling twin that
-  differs only in the store type and uses only public re-exports.
+- Pinned by a `compile_fail,E0308` doctest plus a compiling twin that
+  differs **only** in the store type and uses only public re-exports. Stable
+  rustdoc does not check the error code (verified: a `compile_fail,E0308`
+  snippet failing with E0425 passes), so the `E0308` is documentation; the
+  twin is the real guard — it proves the failing snippet fails for the store
+  type and nothing else.
 
 ### D2. Row format: actix-session's versioned envelope, reimplemented locally
 Write `{"v":1,"state":{...}}` — same shape as actix-session's own stores,
@@ -72,11 +75,12 @@ with a version field for future changes. actix's (de)serializer is
 - `encode_state(&Map) -> Result<String>` serializes a borrowed two-field
   struct (`serialize_map(Some(2))`, as actix does) — no clone of the state,
   which holds the tokens.
-- `decode_state(&str) -> Option<Map<String, Value>>` deserializes a typed
-  `Envelope { v: u8, state: Map<String, Value> }` (`#[derive(Deserialize)]`,
-  unknown fields ignored), then checks `v == 1`. Serde's strict typing rejects
-  `"1"`, `true`, `null` state and missing members; `1.0` is rejected by the
-  `u8` visitor. Anything that fails → `None`.
+- `decode_state(&str) -> Option<Map<String, Value>>` parses the root as a
+  plain JSON object (not a derived `Envelope` struct: serde's derive also
+  accepts the sequence form `[1, {...}]`), requires `"v"` to be the integer
+  `1` via `as_u64` (rejecting `"1"`, `1.0`, `true`), and moves the `"state"`
+  object out of the root (no copy). Anything else → `None`; the serde error
+  is discarded because its text can echo the offending value.
 - No legacy branch. This is a scope decision, not a correctness one:
   actix-session's own decoder migrates the legacy all-strings format
   correctly, and for this crate such a branch would be unambiguous. It is
@@ -111,7 +115,9 @@ deleted (see Migration Plan). Delete-on-load matters for
   sides now see `Value`s.
 
 ### D5. Session ids in logs
-A private `fn key_prefix(&str) -> &str` (first 8 chars) is used in every
+A private `fn key_prefix(&str) -> &str` (first 8 *characters*, cut at a char
+boundary — `s.get(..8).unwrap_or(s)` would return the whole id when byte 8 falls
+inside a multi-byte character) is used in every
 `DbSessionStore` log line, existing (`store.rs:591, 609, 699, 724, 783, 794,
 826`) and new. 8 of 62-alphabet chars is enough to correlate log lines and
 far too little to use: the remaining 56 chars are still ~333 bits.
@@ -138,6 +144,27 @@ not `Clone`). Quickstart and examples keep `session_middleware` +
 new format, constructor, the re-export bypass, and "do not reuse the session
 key for other signed cookies".
 
+### D8. Signed DB cookies use a derived subkey, never the raw session key
+`db_session_middleware` signs with `db_cookie_key(cfg.session_key())`: HKDF-SHA256
+(extract + expand) over `Key::master()` with info
+`b"actix-web-oidc-bff/db-session-cookie/v1"`, expanded to 64 bytes and passed to
+`Key::from`. `session_middleware` keeps the raw key.
+- *Why*: 0.5.x `Private` used only the encryption half of the key. `Signed`
+  starts using the signing half — the half a consumer's own signed cookies
+  (flash messages, preferences) would use if they reuse the session key. Signed
+  cookies do not bind the cookie name, so without separation any value the
+  consumer signs is a valid session cookie and reaches `repo.get`/`repo.delete`
+  as an attacker-chosen session id. The subkey restores the 0.5.x separation;
+  0.6.0 already forces a logout, so it costs nothing extra.
+- *Not* `Key::derive_from`: its HKDF info string is fixed by `cookie`, so anyone
+  deriving from the same master gets the same key — no crate-specific separation.
+- New direct deps `hkdf = "0.12"`, `sha2 = "0.10"`: both already in `Cargo.lock`
+  via `cookie` 0.16, so the dependency tree gains no crates.
+- The info string is versioned; changing it invalidates every DB session cookie.
+- Consequence: a consumer hand-building `SessionMiddleware` through the re-export
+  with the raw key will not interoperate with `db_session_middleware` cookies.
+  That path is already the documented bypass.
+
 ## Risks / Trade-offs
 
 - [Every `DbSessionStore` user is logged out once] → accepted; CHANGELOG
@@ -155,9 +182,10 @@ key for other signed cookies".
   verify step-up `max_age`] → drain deploy, rationale documented.
 - [Rollback to 0.5.x is a second forced logout and orphans the 0.6 rows the
   same way] → same delete-at-drain step.
-- [Signed cookies do not bind the cookie name] → another cookie signed with
-  the same `Key` is a validly signed value; unexploitable without a live id,
-  but documented: do not reuse the session key for other signed cookies.
+- [Signed cookies do not bind the cookie name] → mitigated by D8: the DB
+  cookie is signed with a crate-specific subkey, so a cookie the consumer signs
+  with the session key is not a valid session cookie. Reusing the session key
+  for other cookies is still discouraged in the docs.
 - [Session id visible in the cookie] → it is the bearer credential in both
   modes; forging still needs the 32-byte signing half of the key.
 - [Post-deploy noise] → every stale encrypted cookie logs actix-session's

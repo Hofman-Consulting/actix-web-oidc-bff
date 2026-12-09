@@ -1,10 +1,12 @@
+# session-cookie-security Specification
+
 ## Purpose
 
 Defines how the session cookie's content is protected (signed or encrypted)
 for each supported session store, so that the cookie never exposes session
 state while avoiding encryption where it protects nothing.
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Database-backed sessions use a signed session cookie
 The crate SHALL provide a session-middleware constructor that accepts only the
@@ -26,6 +28,10 @@ two constructors differ only in cookie content security.
 - **WHEN** a request presents a database-backed session cookie signed with a key other than the configured session key
 - **THEN** the request is treated as having no session
 
+#### Scenario: Cookie signed with the raw session key is rejected
+- **WHEN** a request presents a database-backed session cookie whose value was signed with the configured session key itself rather than the derived subkey
+- **THEN** the request is treated as having no session and does not return a server error
+
 #### Scenario: Malformed cookie values never cause a server error
 - **WHEN** a request presents a session cookie that is shorter than a signature, or contains non-ASCII bytes
 - **THEN** the request proceeds with no session and does not return a server error
@@ -37,6 +43,17 @@ two constructors differ only in cookie content security.
 #### Scenario: Sliding expiry applies to the signed constructor
 - **WHEN** the configuration uses sliding expiry and an authenticated request with an unchanged session passes through the database-backed middleware
 - **THEN** the response renews the session cookie
+
+### Requirement: Database-backed session cookies are signed with a derived subkey
+The database-backed constructor SHALL sign its cookie with a key derived from
+the configured session key using HKDF-SHA256 and a crate-specific, versioned
+context string, never with the session key itself, so that values the
+consumer signs with the session key for other purposes are not valid session
+cookies.
+
+#### Scenario: Derivation is deterministic and separated
+- **WHEN** the subkey is derived twice from the same session key
+- **THEN** both derivations are identical and differ from the session key
 
 ### Requirement: Encrypted cookie remains the default for every other store
 The existing session-middleware constructor SHALL continue to encrypt the

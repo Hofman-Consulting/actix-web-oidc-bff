@@ -36,15 +36,14 @@ pub(crate) const LOGIN_AT_FUTURE_SKEW_SECS: i64 = 60;
 
 /// Interpret an already-deserialized [`LOGIN_AT`] value as epoch seconds.
 ///
-/// `Session::insert` JSON-encodes values, so an `i64` round-trips as a bare
-/// JSON number while a `String` round-trips as a quoted JSON string. Both are
-/// accepted so that a type change at the write site cannot silently invalidate
-/// every live session.
+/// Session values are JSON, so an `i64` is stored as a JSON number while a
+/// `String` is stored as a JSON string. Both are accepted so that a type change
+/// at the write site cannot silently invalidate every live session.
 ///
 /// **This is the single definition of that encoding contract.** `DbSessionStore`
-/// (which sees raw `HashMap<String, String>` values) and the `Auth` extractor
-/// (which sees a `Session`) both route through it; if they diverge, one of them
-/// destroys sessions the other considers valid.
+/// (which sees the session state's `serde_json::Value`s) and the `Auth`
+/// extractor (which reads through a `Session`) both route through it; if they
+/// diverge, one of them destroys sessions the other considers valid.
 pub(crate) fn login_at_from_json(value: &serde_json::Value) -> Option<i64> {
     match value {
         serde_json::Value::Number(n) => n.as_i64(),

@@ -16,7 +16,9 @@ identity and tokens live in a server-managed session.
   ID-token validation restricted to asymmetric algorithms (RS*/PS*/ES*;
   `none` and `HS*` are rejected).
 - **Session hardening**: `__Host-`-prefixed, `Secure`, `HttpOnly`,
-  `SameSite=Lax` cookie via the bundled `session_middleware` helper;
+  `SameSite=Lax` cookie via the bundled `db_session_middleware` (signed
+  cookie carrying an opaque id, for `DbSessionStore`) and
+  `session_middleware` (encrypted cookie, for any other store) helpers;
   `session.renew()` on session establishment against fixation; pre-auth state expires after a
   configurable TTL.
 - **Code-first configuration**: no environment variables, no config file
@@ -71,7 +73,7 @@ you cannot get the mismatch:
 
 ```toml
 [dependencies]
-actix-web-oidc-bff = "0.4"
+actix-web-oidc-bff = "0.6"
 # no actix-session entry needed
 ```
 
@@ -79,7 +81,7 @@ actix-web-oidc-bff = "0.4"
 use actix_web_oidc_bff::actix_session::storage::CookieSessionStore;
 ```
 
-Depending on `actix-session` directly is still supported — pin it to `"0.11"`
+Depending on `actix-session` directly is still supported — pin it to `"0.12"`
 to match. The same caveat applies to `actix-web` itself, which is public for
 the same reason (`configure`, `login_route`, `session_key`); pin it to `"4"`.
 
@@ -207,8 +209,10 @@ let change_password = bff::ExtraAuthParams::new([("kc_action", "UPDATE_PASSWORD"
     .expect("change-password variant parameters");
 
 HttpServer::new(move || {
+    // `DbSessionStore` is not `Clone`: one per worker, over a shared repository.
+    let store = bff::DbSessionStore::from_arc_with_config(repo.clone(), &cfg);
     App::new()
-        .wrap(bff::session_middleware(store.clone(), &cfg))
+        .wrap(bff::db_session_middleware(store, &cfg))
         .configure(|sc| bff::configure_app_data(sc, rp.clone(), cfg.clone()))
         .configure(bff::configure)  // the stock four routes, unchanged
         // Public: anyone may start a sign-up.
@@ -665,22 +669,46 @@ development only.
 
 ## Wiring the session store
 
-`DbSessionStore::from_config(repo, &cfg)` takes the pre-auth TTL and the
-absolute session lifetime from the config in one call:
+Wrap the app with `db_session_middleware`. `DbSessionStore` is not `Clone`,
+so build one store per worker over a shared repository;
+`DbSessionStore::from_arc_with_config(repo, &cfg)` (or `from_config` for an
+owned repository) takes the pre-auth TTL and the absolute session lifetime
+from the config in one call:
 
 ```rust,ignore
-let store = bff::DbSessionStore::from_config(repo, &cfg);
+let repo = Arc::new(MyRepo::new(pool));
 
-App::new().wrap(bff::session_middleware(store, &cfg))
+HttpServer::new(move || {
+    let store = bff::DbSessionStore::from_arc_with_config(repo.clone(), &cfg);
+    App::new()
+        .wrap(bff::db_session_middleware(store, &cfg))
+        .configure(bff::configure)
+})
 ```
+
+`db_session_middleware` applies the same cookie hardening as
+`session_middleware`, but **signs** the cookie (HMAC-SHA256) instead of
+encrypting it: the cookie carries only the opaque 64-character session id, so
+encryption would hide nothing. It signs with a subkey derived from the session
+key (HKDF-SHA256 with a crate-specific context), so a value your application
+signs with the same key for another cookie is never a valid session cookie.
+Its parameter type only accepts `DbSessionStore`, so the crate's own
+constructors can never sign a `CookieSessionStore` cookie (which carries the
+tokens). Building `SessionMiddleware` yourself through the re-exported
+`actix_session` bypasses both guarantees.
+
+The row's `state` column holds `{"v":1,"state":{...}}`; a repository that
+queries inside it (e.g. to revoke all of a user's sessions) uses the nested
+path, e.g. Postgres `state->'state'->>'sub'`. Rows in any other format are
+treated as dead and deleted.
 
 `DbSessionStore::new(repo)` still exists and still uses the crate's own
 defaults (7-day max lifetime, 600 s pre-auth TTL) — it does **not** read the
 config. That is a footgun: with `new`, setting
 `.max_session_lifetime(Duration::from_secs(3600))` bounds only the `Auth`
 extractor check, while the stored session row keeps living for the store's
-7-day default. Prefer `from_config`. Only `post_auth_ttl` and `session_expiry`
-are applied automatically, by `session_middleware`.
+7-day default. Prefer `from_config` / `from_arc_with_config`. Only `post_auth_ttl` and `session_expiry`
+are applied automatically, by the middleware constructor.
 
 `SessionExpiry::Sliding` belongs here rather than in the quickstart: it is only
 fully enforced with a store-side check, so pair it with `DbSessionStore`.
@@ -695,6 +723,42 @@ let cfg = bff::OidcBffConfig::builder()
 Under `SessionExpiry::Sliding`, `DbSessionStore::with_touch_coalesce_secs`
 (default 60 s) controls how often TTL renewals hit the repository; see
 [Security notes](#security-notes).
+
+## Upgrading to 0.6
+
+0.6.0 upgrades `actix-session` to 0.12, changes the `DbSessionStore` row
+format, and adds `db_session_middleware`. **Every `DbSessionStore` user is
+logged out once.**
+
+1. Bump the dependency. Custom `SessionStore` implementations (via the
+   `actix_session` re-export) now work on `serde_json::Map<String, Value>`
+   instead of `HashMap<String, String>`.
+2. Replace `session_middleware(DbSessionStore…)` with
+   `db_session_middleware(…)`, as in
+   [Wiring the session store](#wiring-the-session-store).
+3. Change any repository query that reads inside `state` to the nested path
+   (`state->>'sub'` becomes `state->'state'->>'sub'`).
+4. **Deploy with a drain, not a rolling deploy.** With
+   `db_session_middleware`, neither version accepts the other's cookie, so a
+   mixed fleet logs users out back and forth and breaks any login whose
+   `/auth/login` and `/auth/callback` reach different versions. If you keep
+   `session_middleware` + `DbSessionStore`, a 0.5.x instance instead reads a
+   0.6 row as an empty session with the same key and overwrites it on its next
+   write, losing the tokens without revoking them. Either way, 0.5.x does not
+   verify step-up `max_age`.
+5. **Delete all session rows at the drain.** Rows written by 0.5.x are never
+   loaded again under signed cookies, so nothing deletes them, and they still
+   hold refresh tokens. Deleting them does **not** revoke those tokens at the
+   IdP; if that matters, sweep the rows **before 0.6 takes traffic** and send
+   each `refresh_token` (stored as a JSON-encoded string) to the IdP's
+   revocation endpoint.
+6. Expect, right after the deploy, a burst of `actix-session` "failed
+   cryptographic checks" warnings (one per request carrying an old cookie,
+   until it is replaced) and a burst of re-logins hitting the IdP and your
+   repository.
+
+Rolling back to 0.5.x is a second forced logout and orphans the 0.6 rows the
+same way: drain and delete all rows again.
 
 ## Security notes
 
@@ -778,7 +842,9 @@ Under `SessionExpiry::Sliding`, `DbSessionStore::with_touch_coalesce_secs`
   thread-local RNGs that are not fork-safe either. If you ever served requests
   on a forking thread, rotate the session key. Impact would be critical with
   `CookieSessionStore` (the encrypted cookie *is* the session) and negligible
-  with `DbSessionStore` (the cookie only carries a random id).
+  with `session_middleware` + `DbSessionStore` (the cookie only carries a
+  random id). `db_session_middleware` does not encrypt at all, so it is not on
+  this code path.
 
 ## Releasing
 

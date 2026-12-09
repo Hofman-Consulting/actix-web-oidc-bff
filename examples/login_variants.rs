@@ -69,11 +69,13 @@
 //!   its own, so a handler reading the session directly is not bounded by it.
 //!
 //! Production deployments must use `DbSessionStore` with a `SessionRepository`
-//! implementation, constructed with `from_config` so the store's TTLs track the
-//! config:
+//! implementation, constructed with `from_arc_with_config` (one store per
+//! worker, so the store's TTLs track the config) and wired with
+//! `db_session_middleware`, which signs the cookie's opaque session id:
 //!
 //! ```rust,ignore
-//! let store = bff::DbSessionStore::from_config(repo, &cfg);
+//! let store = bff::DbSessionStore::from_arc_with_config(repo.clone(), &cfg);
+//! App::new().wrap(bff::db_session_middleware(store, &cfg))
 //! ```
 
 use std::collections::HashMap;

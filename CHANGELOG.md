@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+> **Breaking.** Every `DbSessionStore` user is logged out once. Deploy with a
+> drain (not a rolling deploy) and delete all session rows at the drain; see
+> the README's "Upgrading to 0.6".
+
+### Added
+
+- **`db_session_middleware(store, &cfg)`** for `DbSessionStore`: the same
+  cookie hardening as `session_middleware`, but the cookie (which carries only
+  the opaque session id) is **signed** (HMAC-SHA256) instead of encrypted, so
+  it no longer goes through the AES-GCM code path behind RUSTSEC-2026-0594. It
+  signs with an HKDF-SHA256 subkey of the session key, never the key itself, so
+  a value the application signs with the same key for another cookie is not a
+  valid session cookie. The parameter type only accepts `DbSessionStore`, so
+  the crate's constructors never sign a `CookieSessionStore` cookie.
+  `session_middleware` is unchanged (encrypted) and remains the constructor for
+  every other store.
+
+### Changed
+
+- **Breaking: `actix-session` 0.11 → 0.12** (re-exported as
+  `actix_web_oidc_bff::actix_session`). `SessionStore` now works on
+  `serde_json::Map<String, Value>` instead of `HashMap<String, String>`;
+  custom `SessionStore` implementations must be updated. `Session`'s
+  `FromRequest` error type is now `Infallible`. MSRV unchanged (1.89).
+- **Breaking: `DbSessionStore` row format.** `SessionRecord::state` is now
+  `{"v":1,"state":{...}}` with values stored as JSON (no double encoding). Any
+  other row — every row written by 0.5.x and earlier among them — is treated
+  as dead: `load()` returns no session and deletes it, and `update_ttl()`
+  deletes it instead of renewing it. Such a delete drops the row's refresh
+  token without revoking it at the IdP. Repository queries that read inside
+  `state` change path: `state->>'sub'` becomes `state->'state'->>'sub'`.
+  `SessionRepository` and `SessionRecord` are unchanged.
+- **Breaking (operational): mixed 0.5.x / 0.6 fleets are unsafe.** With
+  `db_session_middleware`, neither version accepts the other's cookie, so
+  users are logged out back and forth and a login split across versions
+  fails. With `session_middleware` + `DbSessionStore`, a 0.5.x instance reads
+  a 0.6 row as an empty session and overwrites it on its next write (losing
+  the tokens without revocation). 0.5.x also does not verify step-up
+  `max_age`. Switching to `db_session_middleware` also invalidates every
+  existing cookie, and pre-0.6 rows are then never loaded again but still hold
+  refresh tokens. Drain-deploy and delete all session rows at the drain
+  (optionally revoking their refresh tokens first). Expect a burst of
+  `actix-session` "failed cryptographic checks" warnings and of re-logins right
+  after the deploy.
+- `DbSessionStore` log lines identify a session by an eight-character id
+  prefix instead of the full id (a full id plus the session key is enough to
+  mint a cookie).
+- New direct dependencies `hkdf` 0.12 and `sha2` 0.10, both already in the
+  dependency tree via `cookie`.
+- Lockfile: `serde` / `serde_core` / `serde_derive` 1.0.229 (yanked) →
+  1.0.230.
+
 ## [0.5.2] - 2026-12-04
 
 ### Security
