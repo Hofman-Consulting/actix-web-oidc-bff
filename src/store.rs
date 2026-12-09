@@ -3,7 +3,9 @@
 //! `actix-session`'s built-in cookie store keeps all session state in an
 //! encrypted client cookie, which means sessions cannot be revoked server-side
 //! before they expire. For a BFF that holds identity claims, a server-side
-//! store is usually preferable: the cookie carries only an opaque key.
+//! store is usually preferable: the cookie carries only an opaque key. Wrap the
+//! app with [`crate::db_session_middleware`], which signs that key instead of
+//! encrypting it.
 //!
 //! This module provides [`DbSessionStore`], an `actix_session::storage::
 //! SessionStore` adapter that delegates all persistence to a consumer-supplied
@@ -85,6 +87,19 @@
 //! cleared the absolute-lifetime check above — a session past its cap never
 //! reaches `repo.update()` in the first place.
 //!
+//! ## Row format
+//!
+//! [`SessionRecord::state`] is written as `{"v":1,"state":{...}}`, where
+//! `state` maps each session key to its value stored as JSON directly (the
+//! versioned shape `actix-session`'s own stores use). A row in any other
+//! format — every row written by 0.5.x and earlier among them — is treated as
+//! dead: `load()` returns no session and deletes it, and `update_ttl()`
+//! deletes it instead of renewing it. Consumers querying inside `state` must
+//! use the nested path, e.g. Postgres `state->'state'->>'sub'`.
+//!
+//! Log lines identify a session by an eight-character prefix of its id only:
+//! a full id plus the session key is enough to mint a valid cookie.
+//!
 //! ## Storage guidance
 //!
 //! Sliding expiry (`touch()`, driven by [`crate::config::SessionExpiry::Sliding`])
@@ -111,7 +126,7 @@
 //!
 //! ## NOTE on `anyhow`
 //! This is the only place in the crate that uses `anyhow`. It exists here
-//! because `actix-session 0.10`'s `SessionStore` trait API forces
+//! because `actix-session 0.12`'s `SessionStore` trait API forces
 //! `anyhow::Error` into its signature — `LoadError::Other`, `SaveError::Other`,
 //! `UpdateError::Other`, and the `update_ttl`/`delete` return types all take
 //! `anyhow::Error` directly. The trait cannot be satisfied without constructing
@@ -123,7 +138,8 @@ use actix_web::cookie::time::Duration as CookieDuration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rand::{distr::Alphanumeric, RngExt};
-use std::{collections::HashMap, future::Future, sync::Arc};
+use serde_json::{Map, Value};
+use std::{future::Future, sync::Arc};
 
 use crate::config::{DEFAULT_MAX_SESSION_LIFETIME_SECS, DEFAULT_PRE_AUTH_TTL_SECS, MAX_TTL_SECS};
 use crate::session_state;
@@ -134,15 +150,77 @@ use crate::session_state;
 /// depending on it.
 pub type RepoError = Box<dyn std::error::Error + Send + Sync>;
 
+/// Session state as `actix-session` hands it to a store.
+pub(crate) type State = Map<String, Value>;
+
+/// The [`SessionRecord::state`] format version this crate writes and accepts.
+const STATE_FORMAT_VERSION: u8 = 1;
+
+/// Serialize session state for [`SessionRecord::state`] as
+/// `{"v":1,"state":{...}}` — the shape `actix-session`'s own stores use, whose
+/// (de)serializer is not public. Each value is stored as JSON directly.
+///
+/// Serializes through a borrowed view: the state holds the tokens, so it is
+/// never cloned just to be wrapped.
+pub(crate) fn encode_state(state: &State) -> Result<String, serde_json::Error> {
+    struct Envelope<'a>(&'a State);
+
+    impl serde::Serialize for Envelope<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut map = serializer.serialize_map(Some(2))?;
+            map.serialize_entry("v", &STATE_FORMAT_VERSION)?;
+            map.serialize_entry("state", self.0)?;
+            map.end()
+        }
+    }
+
+    serde_json::to_string(&Envelope(state))
+}
+
+/// Parse [`SessionRecord::state`]. Returns `None` for anything but a
+/// `{"v":1,"state":{...}}` envelope (extra top-level members are ignored):
+/// rows written by <= 0.5.x, unversioned objects, other versions, a `"v"` that
+/// is not the integer `1`, a non-object `"state"`, or invalid JSON.
+///
+/// The serde error is discarded on purpose: its text can echo the offending
+/// value, which may be a token.
+fn decode_state(raw: &str) -> Option<State> {
+    // Parsed as a plain object rather than a derived struct: serde's derive
+    // would also accept the sequence form `[1, {...}]`. The state map is moved
+    // out of the root, not copied.
+    let mut root: State = serde_json::from_str(raw).ok()?;
+    // `as_u64` is `None` for `1.0`, `"1"` and `true`, so only the integer 1 passes.
+    if root.get("v")?.as_u64()? != u64::from(STATE_FORMAT_VERSION) {
+        return None;
+    }
+    match root.remove("state")? {
+        Value::Object(state) => Some(state),
+        _ => None,
+    }
+}
+
+/// The first few characters of a session id, for log lines.
+///
+/// A full session id plus the session key is enough to mint a valid cookie,
+/// so log lines carry only this prefix: plenty to correlate lines, far too
+/// little to use. Cuts at a character boundary, so it never panics and never
+/// returns more than eight characters, whatever the input.
+fn key_prefix(key: &str) -> &str {
+    key.char_indices()
+        .nth(8)
+        .map_or(key, |(end, _)| &key[..end])
+}
+
 /// A persisted session row.
 ///
-/// `state` is the JSON-serialized `HashMap<String, String>` of session
-/// entries. The repository stores and returns it verbatim.
+/// `state` is an opaque string the repository stores and returns verbatim; see
+/// the [module docs](self#row-format) for its format.
 #[derive(Debug, Clone)]
 pub struct SessionRecord {
     /// The opaque session key stored in the browser's cookie.
     pub session_key: String,
-    /// JSON-serialized `HashMap<String, String>` of session entries.
+    /// The session entries as `{"v":1,"state":{...}}` JSON.
     pub state: String,
     /// When this row should be treated as expired.
     pub expires_at: DateTime<Utc>,
@@ -157,6 +235,17 @@ pub struct SessionRecord {
 /// repositories that return stale rows. When `load()` finds an expired record
 /// it calls `delete()` as a best-effort cleanup (a failure there is only
 /// logged; it does not turn the load into an error).
+///
+/// `get` must return `state` exactly as it was written (byte-for-byte, or at
+/// least JSON-equivalent with integers kept as integers): a row whose `state`
+/// no longer decodes — truncated by an undersized column, or `1` rewritten as
+/// `1.0` — is treated as dead and deleted, logging its user out without
+/// revoking their tokens.
+///
+/// The adapter logs the `Display` text of every error returned here. Keep the
+/// session key and the state out of those messages: a full session id plus
+/// the session key is enough to mint a valid cookie, and the state holds
+/// tokens.
 #[async_trait]
 pub trait SessionRepository: Send + Sync + 'static {
     /// Fetch a session by key. Returns `None` if missing or expired.
@@ -211,7 +300,8 @@ pub trait SessionRepository: Send + Sync + 'static {
 
 /// `actix-session` store adapter over a [`SessionRepository`].
 ///
-/// Pass directly to `SessionMiddleware::new(store, key)`.
+/// Wrap the app with [`crate::db_session_middleware`]`(store, &cfg)`, which
+/// applies the config's cookie hardening and signs the cookie's opaque key.
 ///
 /// See the [module-level docs](self) for details on the pre-auth TTL cap, the
 /// absolute session lifetime, and the `update()` missing-row contract.
@@ -365,11 +455,7 @@ where
     ///   computed from `__bff_login_at`; see [`hard_cap_expiry`] for the exact
     ///   conditions under which this returns `None` (missing/unparsable/
     ///   future-skewed `__bff_login_at`, or an expired/overflowing hard cap).
-    fn effective_expiry(
-        &self,
-        state: &HashMap<String, String>,
-        ttl_secs: i64,
-    ) -> Option<DateTime<Utc>> {
+    fn effective_expiry(&self, state: &State, ttl_secs: i64) -> Option<DateTime<Utc>> {
         compute_effective_expiry(
             state,
             ttl_secs,
@@ -380,7 +466,7 @@ where
 
     /// Returns `true` if the state contains any token key that must not be
     /// re-inserted after a session has been purged (do-not-resurrect guard).
-    fn state_has_tokens(session_state: &HashMap<String, String>) -> bool {
+    fn state_has_tokens(session_state: &State) -> bool {
         session_state.contains_key(session_state::ACCESS_TOKEN)
             || session_state.contains_key(session_state::REFRESH_TOKEN)
             || session_state.contains_key(session_state::ID_TOKEN)
@@ -399,21 +485,20 @@ where
     /// `update()`: an existing row missing `__bff_login_at` is dead (see
     /// module docs), and injecting `now()` there would silently restart its
     /// absolute-lifetime clock.
-    fn inject_login_at_if_missing(state: &mut HashMap<String, String>) {
+    fn inject_login_at_if_missing(state: &mut State) {
         if state.contains_key(session_state::SUB) && !state.contains_key(session_state::LOGIN_AT) {
             log::warn!(
                 "store: authenticated session state is missing {:?}; injecting now() so the \
                  absolute session lifetime can still be enforced",
                 session_state::LOGIN_AT
             );
-            let ts = Utc::now().timestamp();
-            // MUST be the JSON encoding of an i64 (bare digits, not a quoted
-            // string): the read side (`Session::get` in the `Auth`
-            // extractor) deserializes this value as JSON via
-            // `session_state::login_at_from_json`. `i64` serialization is
-            // infallible, but the fallback keeps this call site panic-free.
-            let encoded = serde_json::to_string(&ts).unwrap_or_else(|_| ts.to_string());
-            state.insert(session_state::LOGIN_AT.to_string(), encoded);
+            // MUST be a JSON number (not a string): the read side
+            // (`Session::get` in the `Auth` extractor) interprets this value
+            // via `session_state::login_at_from_json`.
+            state.insert(
+                session_state::LOGIN_AT.to_string(),
+                Value::from(Utc::now().timestamp()),
+            );
         }
     }
 }
@@ -474,15 +559,12 @@ fn clamp_touch_coalesce_secs(secs: i64) -> i64 {
 
 /// Parse `__bff_login_at` from a session state map.
 ///
-/// Deserializes the raw stored value as JSON and delegates the encoding
-/// decision to [`session_state::login_at_from_json`] — the single shared
-/// definition of the `LOGIN_AT` encoding contract, also used by the `Auth`
-/// extractor. Returns `None` if the key is absent or its value is neither
-/// valid JSON nor one of the two accepted encodings.
-fn parse_login_at(state: &HashMap<String, String>) -> Option<i64> {
-    let raw = state.get(session_state::LOGIN_AT)?;
-    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-    session_state::login_at_from_json(&value)
+/// Delegates the encoding decision to [`session_state::login_at_from_json`] —
+/// the single shared definition of the `LOGIN_AT` encoding contract, also used
+/// by the `Auth` extractor. Returns `None` if the key is absent or its value is
+/// neither of the two accepted encodings.
+fn parse_login_at(state: &State) -> Option<i64> {
+    session_state::login_at_from_json(state.get(session_state::LOGIN_AT)?)
 }
 
 /// Compute the absolute (hard-cap) expiry for an authenticated row, or `None`
@@ -494,7 +576,7 @@ fn parse_login_at(state: &HashMap<String, String>) -> Option<i64> {
 /// - `login_at + max_lifetime_secs` overflows; or
 /// - the computed hard cap has already passed (`hard <= now`).
 fn hard_cap_expiry(
-    state: &HashMap<String, String>,
+    state: &State,
     now: DateTime<Utc>,
     max_lifetime_secs: i64,
 ) -> Option<DateTime<Utc>> {
@@ -520,7 +602,7 @@ fn hard_cap_expiry(
 /// [`DbSessionStore::effective_expiry`] for the field-level summary and
 /// [`hard_cap_expiry`] for the authenticated dead-session conditions.
 fn compute_effective_expiry(
-    state: &HashMap<String, String>,
+    state: &State,
     ttl_secs: i64,
     pre_auth_ttl_secs: i64,
     max_lifetime_secs: i64,
@@ -548,6 +630,27 @@ fn generate_session_key() -> Result<SessionKey, anyhow::Error> {
     SessionKey::try_from(key).map_err(|e| anyhow::anyhow!("Invalid session key: {e}"))
 }
 
+/// Best-effort delete of a dead row: a failure is logged, never propagated.
+async fn delete_dead_row<R: SessionRepository>(repo: &R, key: &str, op: &str, what: &str) {
+    if let Err(e) = repo.delete(key).await {
+        log::warn!(
+            "store::{op}: best-effort delete of {what} session {}… failed: {e}",
+            key_prefix(key)
+        );
+    }
+}
+
+/// Log and delete a row whose `state` is not in the versioned format
+/// ([`decode_state`] returned `None`). Logs only a key prefix: never the
+/// state, which may hold tokens.
+async fn delete_undecodable_row<R: SessionRepository>(repo: &R, key: &str, op: &str) {
+    log::warn!(
+        "store::{op}: session {}… has state in an unsupported format; deleting it",
+        key_prefix(key)
+    );
+    delete_dead_row(repo, key, op, "undecodable").await;
+}
+
 /// `now + ttl_secs`, falling back to a 12-hour expiry on overflow (i.e. an
 /// absurd `ttl_secs` input) rather than panicking.
 ///
@@ -567,7 +670,7 @@ where
     fn load(
         &self,
         session_key: &SessionKey,
-    ) -> impl Future<Output = Result<Option<HashMap<String, String>>, LoadError>> {
+    ) -> impl Future<Output = Result<Option<State>, LoadError>> {
         let repo = self.repo.clone();
         let key = session_key.as_ref().to_owned();
         let max_lifetime_secs = self.max_lifetime_secs;
@@ -586,16 +689,19 @@ where
                     // Enforce expiry regardless of whether the repository already
                     // filtered the row (defense-in-depth for non-compliant repos).
                     if s.expires_at <= now {
-                        if let Err(e) = repo.delete(&key).await {
-                            log::warn!(
-                                "store::load: best-effort delete of expired session {key:?} failed: {e}"
-                            );
-                        }
+                        delete_dead_row(&*repo, &key, "load", "expired").await;
                         return Ok(None);
                     }
 
-                    let state: HashMap<String, String> = serde_json::from_str(&s.state)
-                        .map_err(|e| LoadError::Deserialization(anyhow::anyhow!("{e}")))?;
+                    // A row in any other format (every row written by <= 0.5.x
+                    // among them) is dead. Returning `Ok(None)` rather than
+                    // `LoadError::Deserialization` makes actix discard the
+                    // presented key and mint a fresh one on the next write,
+                    // instead of keeping the key and overwriting this row.
+                    let Some(state) = decode_state(&s.state) else {
+                        delete_undecodable_row(&*repo, &key, "load").await;
+                        return Ok(None);
+                    };
 
                     // Authoritative absolute-lifetime check: runs on every
                     // request carrying a cookie. A `sub`-bearing row whose
@@ -604,12 +710,7 @@ where
                     if state.contains_key(session_state::SUB)
                         && hard_cap_expiry(&state, now, max_lifetime_secs).is_none()
                     {
-                        if let Err(e) = repo.delete(&key).await {
-                            log::warn!(
-                                "store::load: best-effort delete of session {key:?} past its \
-                                 absolute lifetime failed: {e}"
-                            );
-                        }
+                        delete_dead_row(&*repo, &key, "load", "past-lifetime").await;
                         return Ok(None);
                     }
 
@@ -621,7 +722,7 @@ where
 
     fn save(
         &self,
-        session_state: HashMap<String, String>,
+        session_state: State,
         ttl: &CookieDuration,
     ) -> impl Future<Output = Result<SessionKey, SaveError>> {
         let repo = self.repo.clone();
@@ -643,7 +744,7 @@ where
             let session_key = generate_session_key()
                 .map_err(|e| SaveError::Other(anyhow::anyhow!("Key generation failed: {e}")))?;
 
-            let state = serde_json::to_string(&session_state)
+            let state = encode_state(&session_state)
                 .map_err(|e| SaveError::Serialization(anyhow::anyhow!("{e}")))?;
 
             let record = SessionRecord {
@@ -663,7 +764,7 @@ where
     fn update(
         &self,
         session_key: SessionKey,
-        session_state: HashMap<String, String>,
+        session_state: State,
         ttl: &CookieDuration,
     ) -> impl Future<Output = Result<SessionKey, UpdateError>> {
         let repo = self.repo.clone();
@@ -682,9 +783,6 @@ where
         let pre_auth_ttl_secs = self.pre_auth_ttl_secs;
 
         async move {
-            let state = serde_json::to_string(&session_state)
-                .map_err(|e| UpdateError::Serialization(anyhow::anyhow!("{e}")))?;
-
             let Some(expires_at) = expiry else {
                 // Dead session (past the absolute lifetime, or an
                 // unparsable/missing __bff_login_at): delete and return the
@@ -694,14 +792,13 @@ where
                 // its cap, AND what stops a request that stripped
                 // `__bff_login_at` from an otherwise-live session from
                 // restarting its absolute-lifetime clock.
-                if let Err(e) = repo.delete(session_key.as_ref()).await {
-                    log::warn!(
-                        "store::update: best-effort delete of dead session {:?} failed: {e}",
-                        session_key.as_ref()
-                    );
-                }
+                delete_dead_row(&*repo, session_key.as_ref(), "update", "dead").await;
                 return Ok(session_key);
             };
+
+            // Serialized only once the write is known to go ahead.
+            let state = encode_state(&session_state)
+                .map_err(|e| UpdateError::Serialization(anyhow::anyhow!("{e}")))?;
 
             let row_existed = repo
                 .update(session_key.as_ref(), &state, expires_at)
@@ -721,9 +818,9 @@ where
             // authoritative. The stale key resolves to nothing on the next load.
             if Self::state_has_tokens(&session_state) {
                 log::warn!(
-                    "store::update: session key {:?} is missing and state contains tokens — \
+                    "store::update: session {}… is missing and state contains tokens — \
                      dropping write to honour purge",
-                    session_key.as_ref()
+                    key_prefix(session_key.as_ref())
                 );
                 return Ok(session_key);
             }
@@ -778,37 +875,21 @@ where
             // repository failed to filter server-side is dead regardless of
             // what follows.
             if s.expires_at <= now {
-                if let Err(e) = repo.delete(&key).await {
-                    log::warn!(
-                        "store::update_ttl: best-effort delete of expired session {key:?} \
-                         failed: {e}"
-                    );
-                }
+                delete_dead_row(&*repo, &key, "update_ttl", "expired").await;
                 return Ok(());
             }
 
-            let state: HashMap<String, String> = match serde_json::from_str(&s.state) {
-                Ok(state) => state,
-                Err(e) => {
-                    log::warn!(
-                        "store::update_ttl: undeserializable state for session {key:?}, \
-                         deleting: {e}"
-                    );
-                    if let Err(e) = repo.delete(&key).await {
-                        log::warn!(
-                            "store::update_ttl: best-effort delete of undeserializable session \
-                             {key:?} failed: {e}"
-                        );
-                    }
-                    return Ok(());
-                }
+            // Same format rule as load(): a row in any other format is
+            // deleted, never renewed.
+            let Some(state) = decode_state(&s.state) else {
+                delete_undecodable_row(&*repo, &key, "update_ttl").await;
+                return Ok(());
             };
 
             // (3) Anonymous/pre-auth rows are never renewed here — this is
             // the fix for the defect this module addresses. `update_ttl`
             // fires for ANY unchanged session under sliding expiry,
-            // authenticated or not (see vendored actix-session
-            // middleware.rs). Pre-auth state completes in seconds and has no
+            // authenticated or not (see actix-session's middleware.rs). Pre-auth state completes in seconds and has no
             // legitimate need for sliding renewal — renewing it here would
             // only widen the flood window for free, letting an attacker keep
             // flood rows alive indefinitely by pinging once per coalescing
@@ -821,12 +902,7 @@ where
             let Some(new_expiry) =
                 compute_effective_expiry(&state, ttl_secs, pre_auth_ttl_secs, max_lifetime_secs)
             else {
-                if let Err(e) = repo.delete(&key).await {
-                    log::warn!(
-                        "store::update_ttl: best-effort delete of session {key:?} past its \
-                         absolute lifetime failed: {e}"
-                    );
-                }
+                delete_dead_row(&*repo, &key, "update_ttl", "past-lifetime").await;
                 return Ok(());
             };
 
@@ -881,191 +957,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use crate::test_support::{FailingDeleteRepo, InMemoryRepo};
     use std::time::Duration;
-
-    // ---------------------------------------------------------------------------
-    // InMemoryRepo — test double
-    // ---------------------------------------------------------------------------
-
-    /// A simple in-memory [`SessionRepository`] that records every `delete`,
-    /// `touch`, and `insert` call so tests can assert best-effort cleanup and
-    /// write-skip behaviour.
-    ///
-    /// `update()` returns `Ok(true)` when the key exists and `Ok(false)` when it
-    /// does not, matching the [`SessionRepository`] contract. `touch()` follows
-    /// the documented contract: it only updates a row that already exists and
-    /// never inserts.
-    struct InMemoryRepo {
-        rows: Mutex<HashMap<String, SessionRecord>>,
-        deletes: Mutex<Vec<String>>,
-        touches: Mutex<Vec<String>>,
-        inserts: Mutex<Vec<String>>,
-        /// When set, `get()` returns this error instead of consulting `rows`.
-        get_error: Mutex<Option<String>>,
-    }
-
-    impl InMemoryRepo {
-        fn new() -> Self {
-            Self {
-                rows: Mutex::new(HashMap::new()),
-                deletes: Mutex::new(Vec::new()),
-                touches: Mutex::new(Vec::new()),
-                inserts: Mutex::new(Vec::new()),
-                get_error: Mutex::new(None),
-            }
-        }
-
-        fn seed(&self, record: SessionRecord) {
-            self.rows
-                .lock()
-                .unwrap()
-                .insert(record.session_key.clone(), record);
-        }
-
-        fn deleted_keys(&self) -> Vec<String> {
-            self.deletes.lock().unwrap().clone()
-        }
-
-        fn touch_count(&self) -> usize {
-            self.touches.lock().unwrap().len()
-        }
-
-        fn insert_count(&self) -> usize {
-            self.inserts.lock().unwrap().len()
-        }
-
-        fn row_count(&self) -> usize {
-            self.rows.lock().unwrap().len()
-        }
-
-        fn get_row(&self, key: &str) -> Option<SessionRecord> {
-            self.rows.lock().unwrap().get(key).cloned()
-        }
-
-        fn fail_get_with(&self, msg: &str) {
-            *self.get_error.lock().unwrap() = Some(msg.to_string());
-        }
-    }
-
-    #[async_trait]
-    impl SessionRepository for InMemoryRepo {
-        async fn get(&self, session_key: &str) -> Result<Option<SessionRecord>, RepoError> {
-            if let Some(msg) = self.get_error.lock().unwrap().clone() {
-                return Err(msg.into());
-            }
-            Ok(self.rows.lock().unwrap().get(session_key).cloned())
-        }
-
-        async fn insert(&self, record: &SessionRecord) -> Result<(), RepoError> {
-            self.inserts
-                .lock()
-                .unwrap()
-                .push(record.session_key.clone());
-            self.rows
-                .lock()
-                .unwrap()
-                .insert(record.session_key.clone(), record.clone());
-            Ok(())
-        }
-
-        async fn update(
-            &self,
-            session_key: &str,
-            state: &str,
-            expires_at: DateTime<Utc>,
-        ) -> Result<bool, RepoError> {
-            let mut rows = self.rows.lock().unwrap();
-            if let Some(rec) = rows.get_mut(session_key) {
-                rec.state = state.to_owned();
-                rec.expires_at = expires_at;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        }
-
-        async fn touch(
-            &self,
-            session_key: &str,
-            expires_at: DateTime<Utc>,
-        ) -> Result<(), RepoError> {
-            self.touches.lock().unwrap().push(session_key.to_owned());
-            let mut rows = self.rows.lock().unwrap();
-            if let Some(rec) = rows.get_mut(session_key) {
-                rec.expires_at = expires_at;
-            }
-            Ok(())
-        }
-
-        async fn delete(&self, session_key: &str) -> Result<(), RepoError> {
-            self.rows.lock().unwrap().remove(session_key);
-            self.deletes.lock().unwrap().push(session_key.to_owned());
-            Ok(())
-        }
-    }
-
-    /// Variant that always fails `delete()` — used to verify that a failing
-    /// best-effort delete does not propagate as an error.
-    ///
-    /// `update()` delegates to the inner repo and returns `Ok(true)`/`Ok(false)`
-    /// per the [`SessionRepository`] contract.
-    struct FailingDeleteRepo {
-        inner: InMemoryRepo,
-    }
-
-    impl FailingDeleteRepo {
-        fn new() -> Self {
-            Self {
-                inner: InMemoryRepo::new(),
-            }
-        }
-
-        fn seed(&self, record: SessionRecord) {
-            self.inner.seed(record);
-        }
-    }
-
-    #[async_trait]
-    impl SessionRepository for FailingDeleteRepo {
-        async fn get(&self, session_key: &str) -> Result<Option<SessionRecord>, RepoError> {
-            self.inner.get(session_key).await
-        }
-
-        async fn insert(&self, record: &SessionRecord) -> Result<(), RepoError> {
-            self.inner.insert(record).await
-        }
-
-        async fn update(
-            &self,
-            session_key: &str,
-            state: &str,
-            expires_at: DateTime<Utc>,
-        ) -> Result<bool, RepoError> {
-            self.inner.update(session_key, state, expires_at).await
-        }
-
-        async fn touch(
-            &self,
-            session_key: &str,
-            expires_at: DateTime<Utc>,
-        ) -> Result<(), RepoError> {
-            self.inner.touch(session_key, expires_at).await
-        }
-
-        async fn delete(&self, _session_key: &str) -> Result<(), RepoError> {
-            Err("simulated delete failure".into())
-        }
-    }
 
     // ---------------------------------------------------------------------------
     // Helpers
     // ---------------------------------------------------------------------------
 
-    fn make_state(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    fn make_state(pairs: &[(&str, &str)]) -> State {
         pairs
             .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .map(|(k, v)| (k.to_string(), Value::from(*v)))
             .collect()
     }
 
@@ -1089,25 +991,25 @@ mod tests {
             .collect()
     }
 
-    fn pre_auth_state() -> HashMap<String, String> {
+    fn pre_auth_state() -> State {
         make_state(&[("oidc_state", "abc123"), ("nonce", "xyz")])
     }
 
     /// State with `LOGIN_AT` set to `now`, JSON-encoded as `Session::insert`
     /// would encode an `i64` (bare digits, no quotes).
-    fn authenticated_state() -> HashMap<String, String> {
+    fn authenticated_state() -> State {
         let mut state = make_state(&[
             (session_state::SUB, "user-42"),
             ("email", "user@example.com"),
         ]);
         state.insert(
             session_state::LOGIN_AT.to_string(),
-            Utc::now().timestamp().to_string(),
+            Value::from(Utc::now().timestamp()),
         );
         state
     }
 
-    fn token_bearing_state() -> HashMap<String, String> {
+    fn token_bearing_state() -> State {
         let mut state = make_state(&[
             (session_state::SUB, "user-42"),
             (session_state::ACCESS_TOKEN, "at-secret"),
@@ -1116,17 +1018,33 @@ mod tests {
         ]);
         state.insert(
             session_state::LOGIN_AT.to_string(),
-            Utc::now().timestamp().to_string(),
+            Value::from(Utc::now().timestamp()),
         );
         state
     }
 
-    fn seed_authenticated_row(repo: &InMemoryRepo, key_str: &str, expires_in: chrono::Duration) {
+    /// A row as written by <= 0.5.x for an authenticated, token-bearing
+    /// session: every value a JSON-encoded string.
+    fn legacy_authenticated_row() -> String {
+        serde_json::json!({
+            session_state::SUB: "\"user-42\"",
+            session_state::LOGIN_AT: Utc::now().timestamp().to_string(),
+            session_state::ACCESS_TOKEN: "\"at-secret\"",
+        })
+        .to_string()
+    }
+
+    /// Seed a row whose `state` is `raw`, verbatim (format-rejection tests only).
+    fn seed_raw<R: std::ops::Deref<Target = InMemoryRepo>>(repo: &R, key: &str, raw: &str) {
         repo.seed(SessionRecord {
-            session_key: key_str.to_owned(),
-            state: serde_json::to_string(&authenticated_state()).unwrap(),
-            expires_at: Utc::now() + expires_in,
+            session_key: key.to_owned(),
+            state: raw.to_owned(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
         });
+    }
+
+    fn seed_authenticated_row(repo: &InMemoryRepo, key_str: &str, expires_in: chrono::Duration) {
+        repo.seed_state(key_str, &authenticated_state(), Utc::now() + expires_in);
     }
 
     // ---------------------------------------------------------------------------
@@ -1190,11 +1108,11 @@ mod tests {
 
         // Seed a row so update() finds it.
         let key_str = random_key_str();
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: "{}".to_owned(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
-        });
+        repo.seed_state(
+            &key_str,
+            &Map::new(),
+            Utc::now() + chrono::Duration::hours(1),
+        );
         let session_key = SessionKey::try_from(key_str.clone()).unwrap();
 
         let before = Utc::now();
@@ -1221,11 +1139,11 @@ mod tests {
         let store = DbSessionStore::from_arc(repo.clone());
 
         let key_str = random_key_str();
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: "{}".to_owned(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
-        });
+        repo.seed_state(
+            &key_str,
+            &Map::new(),
+            Utc::now() + chrono::Duration::hours(1),
+        );
         let session_key = SessionKey::try_from(key_str.clone()).unwrap();
 
         let before = Utc::now();
@@ -1283,11 +1201,11 @@ mod tests {
         let store = DbSessionStore::from_arc(repo.clone());
 
         let key_str = random_key_str();
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: "{}".to_owned(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
-        });
+        repo.seed_state(
+            &key_str,
+            &Map::new(),
+            Utc::now() + chrono::Duration::hours(1),
+        );
         let session_key = SessionKey::try_from(key_str.clone()).unwrap();
 
         // State has both `sub` (authenticated) and an oidc_pre_auth field,
@@ -1397,6 +1315,7 @@ mod tests {
             row_count_before,
             "do-not-resurrect: repo must remain unchanged"
         );
+        assert_eq!(repo.insert_count(), 0, "do-not-resurrect: no insert");
     }
 
     /// A-2 — when the key exists, the same key is returned (non-fallback path).
@@ -1454,7 +1373,7 @@ mod tests {
         let store = DbSessionStore::new(InMemoryRepo::new()).with_max_lifetime_secs(3600);
         let login_at = Utc::now().timestamp() - 3000; // logged in 3000s ago
         let mut state = authenticated_state();
-        state.insert(session_state::LOGIN_AT.to_string(), login_at.to_string());
+        state.insert(session_state::LOGIN_AT.to_string(), Value::from(login_at));
 
         // Requesting an 8h TTL — far beyond the 1h max lifetime from login.
         let expiry = store
@@ -1475,7 +1394,7 @@ mod tests {
         let store = DbSessionStore::new(InMemoryRepo::new()).with_max_lifetime_secs(3600);
         let login_at = Utc::now().timestamp() - 7200; // logged in 2h ago, max is 1h
         let mut state = authenticated_state();
-        state.insert(session_state::LOGIN_AT.to_string(), login_at.to_string());
+        state.insert(session_state::LOGIN_AT.to_string(), Value::from(login_at));
 
         assert!(store.effective_expiry(&state, 3600).is_none());
     }
@@ -1495,7 +1414,7 @@ mod tests {
         let mut state = make_state(&[(session_state::SUB, "user-42")]);
         state.insert(
             session_state::LOGIN_AT.to_string(),
-            "not-a-number".to_string(),
+            Value::from("not-a-number"),
         );
         assert!(store.effective_expiry(&state, 3600).is_none());
     }
@@ -1507,7 +1426,7 @@ mod tests {
         let store = DbSessionStore::new(InMemoryRepo::new());
         let mut state = make_state(&[(session_state::SUB, "user-42")]);
         let future = Utc::now().timestamp() + 3600;
-        state.insert(session_state::LOGIN_AT.to_string(), future.to_string());
+        state.insert(session_state::LOGIN_AT.to_string(), Value::from(future));
         assert!(store.effective_expiry(&state, 3600).is_none());
     }
 
@@ -1519,7 +1438,7 @@ mod tests {
         let slightly_future = Utc::now().timestamp() + 30;
         state.insert(
             session_state::LOGIN_AT.to_string(),
-            slightly_future.to_string(),
+            Value::from(slightly_future),
         );
         assert!(store.effective_expiry(&state, 3600).is_some());
     }
@@ -1530,7 +1449,7 @@ mod tests {
     async fn effective_expiry_overflow_is_none() {
         let store = DbSessionStore::new(InMemoryRepo::new()).with_max_lifetime_secs(i64::MAX);
         let mut state = make_state(&[(session_state::SUB, "user-42")]);
-        state.insert(session_state::LOGIN_AT.to_string(), i64::MAX.to_string());
+        state.insert(session_state::LOGIN_AT.to_string(), Value::from(i64::MAX));
         assert!(store.effective_expiry(&state, 3600).is_none());
     }
 
@@ -1543,10 +1462,13 @@ mod tests {
         let now = Utc::now().timestamp();
 
         let mut bare_number_state = make_state(&[(session_state::SUB, "user-42")]);
-        bare_number_state.insert(session_state::LOGIN_AT.to_string(), now.to_string());
+        bare_number_state.insert(session_state::LOGIN_AT.to_string(), Value::from(now));
 
         let mut quoted_string_state = make_state(&[(session_state::SUB, "user-42")]);
-        quoted_string_state.insert(session_state::LOGIN_AT.to_string(), format!("\"{now}\""));
+        quoted_string_state.insert(
+            session_state::LOGIN_AT.to_string(),
+            Value::from(now.to_string()),
+        );
 
         let a = store
             .effective_expiry(&bare_number_state, 3600)
@@ -1797,11 +1719,7 @@ mod tests {
         let repo = Arc::new(InMemoryRepo::new());
         let key_str = random_key_str();
         let original_expiry = Utc::now() + chrono::Duration::seconds(30);
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: serde_json::to_string(&pre_auth_state()).unwrap(),
-            expires_at: original_expiry,
-        });
+        repo.seed_state(&key_str, &pre_auth_state(), original_expiry);
 
         let store = DbSessionStore::from_arc(repo.clone()).with_pre_auth_ttl_secs(600);
         let session_key = SessionKey::try_from(key_str.clone()).unwrap();
@@ -1828,11 +1746,11 @@ mod tests {
     async fn update_ttl_skips_touch_entirely_for_anonymous_row() {
         let repo = Arc::new(InMemoryRepo::new());
         let key_str = random_key_str();
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: serde_json::to_string(&pre_auth_state()).unwrap(),
-            expires_at: Utc::now() + chrono::Duration::seconds(30),
-        });
+        repo.seed_state(
+            &key_str,
+            &pre_auth_state(),
+            Utc::now() + chrono::Duration::seconds(30),
+        );
 
         let store = DbSessionStore::from_arc(repo.clone());
         let session_key = SessionKey::try_from(key_str.clone()).unwrap();
@@ -1857,12 +1775,8 @@ mod tests {
         let key_str = random_key_str();
         let login_at = Utc::now().timestamp() - 3000;
         let mut state = authenticated_state();
-        state.insert(session_state::LOGIN_AT.to_string(), login_at.to_string());
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: serde_json::to_string(&state).unwrap(),
-            expires_at: Utc::now() + chrono::Duration::seconds(30),
-        });
+        state.insert(session_state::LOGIN_AT.to_string(), Value::from(login_at));
+        repo.seed_state(&key_str, &state, Utc::now() + chrono::Duration::seconds(30));
 
         let store = DbSessionStore::from_arc(repo.clone()).with_max_lifetime_secs(3600);
         let session_key = SessionKey::try_from(key_str.clone()).unwrap();
@@ -1923,14 +1837,10 @@ mod tests {
         // Already sitting exactly at (or effectively at) a 1h expiry.
         let login_at = Utc::now().timestamp() - 100;
         let mut state = authenticated_state();
-        state.insert(session_state::LOGIN_AT.to_string(), login_at.to_string());
+        state.insert(session_state::LOGIN_AT.to_string(), Value::from(login_at));
         let current_expiry =
             Utc::now() + chrono::Duration::hours(1) + chrono::Duration::seconds(200);
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: serde_json::to_string(&state).unwrap(),
-            expires_at: current_expiry,
-        });
+        repo.seed_state(&key_str, &state, current_expiry);
 
         let store = DbSessionStore::from_arc(repo.clone());
         let session_key = SessionKey::try_from(key_str.clone()).unwrap();
@@ -1996,26 +1906,29 @@ mod tests {
         assert_eq!(repo.touch_count(), 1);
     }
 
-    /// Undeserializable state is deleted rather than causing an error.
+    /// A row that is not in the versioned format is deleted, never renewed,
+    /// and does not cause an error.
     #[actix_web::test]
     async fn update_ttl_deletes_on_undeserializable_state() {
-        let repo = Arc::new(InMemoryRepo::new());
-        let key_str = random_key_str();
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: "not valid json".to_owned(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
-        });
+        for raw in [legacy_authenticated_row(), "not valid json".to_owned()] {
+            let repo = Arc::new(InMemoryRepo::new());
+            let key_str = random_key_str();
+            seed_raw(&repo, &key_str, &raw);
 
-        let store = DbSessionStore::from_arc(repo.clone());
-        let session_key = SessionKey::try_from(key_str.clone()).unwrap();
+            let store = DbSessionStore::from_arc(repo.clone());
+            let session_key = SessionKey::try_from(key_str.clone()).unwrap();
 
-        let result = store
-            .update_ttl(&session_key, &CookieDuration::hours(1))
-            .await;
-        assert!(result.is_ok());
-        assert!(repo.get_row(&key_str).is_none());
-        assert!(repo.deleted_keys().contains(&key_str));
+            let result = store
+                .update_ttl(&session_key, &CookieDuration::hours(12))
+                .await;
+            assert!(result.is_ok(), "{raw}");
+            assert!(
+                repo.get_row(&key_str).is_none(),
+                "{raw}: row must be deleted"
+            );
+            assert_eq!(repo.touch_count(), 0, "{raw}: row must not be renewed");
+            assert!(repo.deleted_keys().contains(&key_str), "{raw}");
+        }
     }
 
     /// A session past its absolute lifetime is deleted by update_ttl, not
@@ -2026,12 +1939,8 @@ mod tests {
         let key_str = random_key_str();
         let login_at = Utc::now().timestamp() - 7200;
         let mut state = authenticated_state();
-        state.insert(session_state::LOGIN_AT.to_string(), login_at.to_string());
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: serde_json::to_string(&state).unwrap(),
-            expires_at: Utc::now() + chrono::Duration::seconds(30),
-        });
+        state.insert(session_state::LOGIN_AT.to_string(), Value::from(login_at));
+        repo.seed_state(&key_str, &state, Utc::now() + chrono::Duration::seconds(30));
 
         let store = DbSessionStore::from_arc(repo.clone()).with_max_lifetime_secs(3600);
         let session_key = SessionKey::try_from(key_str.clone()).unwrap();
@@ -2061,14 +1970,10 @@ mod tests {
             + chrono::Duration::seconds(max_lifetime_secs);
 
         let mut state = authenticated_state();
-        state.insert(session_state::LOGIN_AT.to_string(), login_at.to_string());
+        state.insert(session_state::LOGIN_AT.to_string(), Value::from(login_at));
         // Row is already sitting at the hard cap (as if a previous
         // update_ttl call already clamped it there).
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: serde_json::to_string(&state).unwrap(),
-            expires_at: hard_cap,
-        });
+        repo.seed_state(&key_str, &state, hard_cap);
 
         let store =
             DbSessionStore::from_arc(repo.clone()).with_max_lifetime_secs(max_lifetime_secs);
@@ -2108,13 +2013,9 @@ mod tests {
         let key_str = random_key_str();
         let login_at = Utc::now().timestamp() - 7200;
         let mut state = authenticated_state();
-        state.insert(session_state::LOGIN_AT.to_string(), login_at.to_string());
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: serde_json::to_string(&state).unwrap(),
-            // The row's own expiry has not lapsed yet...
-            expires_at: Utc::now() + chrono::Duration::hours(6),
-        });
+        state.insert(session_state::LOGIN_AT.to_string(), Value::from(login_at));
+        // The row's own expiry has not lapsed yet...
+        repo.seed_state(&key_str, &state, Utc::now() + chrono::Duration::hours(6));
 
         // ...but the absolute lifetime (1h from login, 2h ago) has.
         let store = DbSessionStore::from_arc(repo.clone()).with_max_lifetime_secs(3600);
@@ -2123,6 +2024,12 @@ mod tests {
         let result = store.load(&session_key).await.unwrap();
         assert_eq!(result, None);
         assert!(repo.deleted_keys().contains(&key_str));
+
+        // Positive control: the same versioned row loads under a lifetime it
+        // is still within, so the rejection above is the lifetime, not format.
+        repo.seed_state(&key_str, &state, Utc::now() + chrono::Duration::hours(6));
+        let store = DbSessionStore::from_arc(repo.clone()).with_max_lifetime_secs(10_800);
+        assert_eq!(store.load(&session_key).await.unwrap(), Some(state));
     }
 
     /// A `sub`-bearing row with no `LOGIN_AT` at all is rejected by `load()`.
@@ -2131,11 +2038,7 @@ mod tests {
         let repo = Arc::new(InMemoryRepo::new());
         let key_str = random_key_str();
         let state = make_state(&[(session_state::SUB, "user-42")]);
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: serde_json::to_string(&state).unwrap(),
-            expires_at: Utc::now() + chrono::Duration::hours(6),
-        });
+        repo.seed_state(&key_str, &state, Utc::now() + chrono::Duration::hours(6));
 
         let store = DbSessionStore::from_arc(repo.clone());
         let session_key = SessionKey::try_from(key_str.clone()).unwrap();
@@ -2175,21 +2078,21 @@ mod tests {
         let after = Utc::now().timestamp();
 
         let row = repo.get_row(key.as_ref()).unwrap();
-        let persisted: HashMap<String, String> = serde_json::from_str(&row.state).unwrap();
+        let persisted = decode_state(&row.state).expect("saved row must decode");
         let login_at = parse_login_at(&persisted).expect("LOGIN_AT must have been injected");
         assert!(login_at >= before && login_at <= after);
     }
 
     /// CRITICAL fix regression test: the value `inject_login_at_if_missing`
-    /// writes must be the JSON encoding of an `i64` (bare digits), because
+    /// writes must be a JSON number (an `i64`), because
     /// the read side (`Session::get` in the `Auth` extractor) deserializes
     /// it as JSON. A plausible-looking regression — e.g. switching to
     /// `format!("\"{ts}\"")` or a bare `ts.to_string()` that happened to
     /// diverge from the JSON encoding — would compile and keep every other
     /// store test green while silently 401'ing every healed session. This
     /// asserts the persisted raw value round-trips through the exact same
-    /// path the extractor uses: `serde_json::from_str` into a `Value`, then
-    /// `session_state::login_at_from_json`.
+    /// path the extractor uses: `session_state::login_at_from_json` on the
+    /// stored `Value`.
     #[actix_web::test]
     async fn injected_login_at_parses_through_the_extractor_json_path() {
         let repo = Arc::new(InMemoryRepo::new());
@@ -2201,17 +2104,18 @@ mod tests {
         let after = Utc::now().timestamp();
 
         let row = repo.get_row(key.as_ref()).unwrap();
-        let persisted: HashMap<String, String> = serde_json::from_str(&row.state).unwrap();
-        let raw = persisted
-            .get(session_state::LOGIN_AT)
-            .expect("LOGIN_AT must have been injected");
+        // Parse the raw row independently of `decode_state`, so a bug shared
+        // by encoder and decoder cannot hide here.
+        let envelope: Value = serde_json::from_str(&row.state).expect("row must be JSON");
+        let value = &envelope["state"][session_state::LOGIN_AT];
+        assert!(
+            value.is_i64(),
+            "injected LOGIN_AT must be persisted as a JSON number, got {value}"
+        );
 
         // Exactly the path `Session::get` + the extractor's JSON decoding
-        // would take, bypassing this module's own (more permissive)
-        // `parse_login_at` entirely.
-        let value: serde_json::Value =
-            serde_json::from_str(raw).expect("injected LOGIN_AT must itself be valid JSON");
-        let login_at = session_state::login_at_from_json(&value)
+        // would take, bypassing this module's own `parse_login_at` entirely.
+        let login_at = session_state::login_at_from_json(value)
             .expect("injected LOGIN_AT must parse via the shared extractor contract");
 
         assert!(login_at >= before && login_at <= after);
@@ -2228,11 +2132,11 @@ mod tests {
     async fn update_on_sub_without_login_at_is_treated_as_dead() {
         let repo = Arc::new(InMemoryRepo::new());
         let key_str = random_key_str();
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: "{}".to_owned(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
-        });
+        repo.seed_state(
+            &key_str,
+            &Map::new(),
+            Utc::now() + chrono::Duration::hours(1),
+        );
         let store = DbSessionStore::from_arc(repo.clone());
         let session_key = SessionKey::try_from(key_str.clone()).unwrap();
 
@@ -2269,12 +2173,12 @@ mod tests {
         let key_str = random_key_str();
         let login_at = Utc::now().timestamp() - 7200;
         let mut seeded_state = authenticated_state();
-        seeded_state.insert(session_state::LOGIN_AT.to_string(), login_at.to_string());
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: serde_json::to_string(&seeded_state).unwrap(),
-            expires_at: Utc::now() + chrono::Duration::hours(1),
-        });
+        seeded_state.insert(session_state::LOGIN_AT.to_string(), Value::from(login_at));
+        repo.seed_state(
+            &key_str,
+            &seeded_state,
+            Utc::now() + chrono::Duration::hours(1),
+        );
 
         let store = DbSessionStore::from_arc(repo.clone()).with_max_lifetime_secs(3600);
         let session_key = SessionKey::try_from(key_str.clone()).unwrap();
@@ -2282,7 +2186,7 @@ mod tests {
         // Caller submits state carrying the same (now-expired-by-hard-cap)
         // LOGIN_AT — as would happen for a request racing its own expiry.
         let mut submitted_state = make_state(&[(session_state::SUB, "user-42")]);
-        submitted_state.insert(session_state::LOGIN_AT.to_string(), login_at.to_string());
+        submitted_state.insert(session_state::LOGIN_AT.to_string(), Value::from(login_at));
 
         let row_count_before = repo.row_count();
         let returned_key = store
@@ -2334,11 +2238,7 @@ mod tests {
         let repo = Arc::new(InMemoryRepo::new());
         let key_str = random_key_str();
 
-        repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: serde_json::to_string(&make_state(&[("x", "1")])).unwrap(),
-            expires_at: past_expiry(),
-        });
+        repo.seed_state(&key_str, &make_state(&[("x", "1")]), past_expiry());
 
         let store = DbSessionStore::from_arc(repo);
         let session_key = SessionKey::try_from(key_str).unwrap();
@@ -2355,11 +2255,7 @@ mod tests {
 
         // Part 1: successful delete — key appears in the delete log.
         let good_repo = Arc::new(InMemoryRepo::new());
-        good_repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: serde_json::to_string(&make_state(&[("x", "1")])).unwrap(),
-            expires_at: past_expiry(),
-        });
+        good_repo.seed_state(&key_str, &make_state(&[("x", "1")]), past_expiry());
         let store = DbSessionStore::from_arc(good_repo.clone());
         let session_key = SessionKey::try_from(key_str.clone()).unwrap();
         let result = store.load(&session_key).await.unwrap();
@@ -2371,11 +2267,7 @@ mod tests {
 
         // Part 2: failing delete — load still returns Ok(None), not Err.
         let fail_repo = Arc::new(FailingDeleteRepo::new());
-        fail_repo.seed(SessionRecord {
-            session_key: key_str.clone(),
-            state: serde_json::to_string(&make_state(&[("x", "1")])).unwrap(),
-            expires_at: past_expiry(),
-        });
+        fail_repo.seed_state(&key_str, &make_state(&[("x", "1")]), past_expiry());
         let store2 = DbSessionStore::from_arc(fail_repo);
         let session_key2 = SessionKey::try_from(key_str).unwrap();
         let result2 = store2.load(&session_key2).await;
@@ -2461,5 +2353,445 @@ mod tests {
             expiry >= lower && expiry <= upper,
             "overflow expiry {expiry} not within the expected 12h fallback window"
         );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Row format: versioned envelope `{"v":1,"state":{...}}`
+    // ---------------------------------------------------------------------------
+
+    /// Session state exercising every JSON value kind.
+    fn rich_state() -> State {
+        let mut state = make_state(&[(session_state::SUB, "abc")]);
+        state.insert(
+            session_state::LOGIN_AT.to_string(),
+            Value::from(1_700_000_000_i64),
+        );
+        state.insert("n".to_string(), Value::from(-1.5));
+        state.insert("flag".to_string(), Value::Bool(true));
+        state.insert("none".to_string(), Value::Null);
+        state.insert(
+            "list".to_string(),
+            serde_json::json!([1, "two", {"three": 3}]),
+        );
+        state.insert("obj".to_string(), serde_json::json!({"nested": {"k": "v"}}));
+        state
+    }
+
+    #[test]
+    fn encode_state_writes_a_versioned_single_encoded_envelope() {
+        let mut state = make_state(&[(session_state::SUB, "abc")]);
+        state.insert(
+            session_state::LOGIN_AT.to_string(),
+            Value::from(1_700_000_000_i64),
+        );
+
+        let raw = encode_state(&state).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+
+        assert_eq!(
+            parsed,
+            serde_json::json!({"v": 1, "state": Value::Object(state)}),
+            "row must be exactly {{\"v\":1,\"state\":{{...}}}}"
+        );
+        // Single encoding: `sub` is the JSON string "abc", not "\"abc\"".
+        assert_eq!(parsed["state"][session_state::SUB], Value::from("abc"));
+        assert!(parsed["state"][session_state::LOGIN_AT].is_i64());
+    }
+
+    #[test]
+    fn encode_then_decode_round_trips_every_value_kind() {
+        let state = rich_state();
+        let raw = encode_state(&state).unwrap();
+        assert_eq!(decode_state(&raw), Some(state));
+    }
+
+    #[test]
+    fn encode_then_decode_round_trips_a_large_state() {
+        let mut state = authenticated_state();
+        for (key, len) in [
+            (session_state::ACCESS_TOKEN, 6_000),
+            (session_state::REFRESH_TOKEN, 6_000),
+            (session_state::ID_TOKEN, 8_000),
+        ] {
+            state.insert(key.to_string(), Value::from("x".repeat(len)));
+        }
+        let raw = encode_state(&state).unwrap();
+        assert!(raw.len() > 20_000);
+        assert_eq!(decode_state(&raw), Some(state));
+    }
+
+    #[test]
+    fn decode_state_ignores_extra_top_level_members() {
+        let decoded = decode_state(r#"{"v":1,"state":{"a":1},"extra":true}"#);
+        let expected = serde_json::json!({"a": 1});
+        assert_eq!(decoded.map(Value::Object), Some(expected));
+    }
+
+    #[test]
+    fn decode_state_rejects_everything_but_the_v1_envelope() {
+        for raw in [
+            r#"{"sub":"\"abc\""}"#,        // <= 0.5.x legacy format
+            r#"{"sub":"abc"}"#,            // unversioned object
+            r#"{"v":2,"state":{}}"#,       // other (newer) version
+            r#"{"v":"1","state":{}}"#,     // string version
+            r#"{"v":1.0,"state":{}}"#,     // float version
+            r#"{"v":true,"state":{}}"#,    // bool version
+            r#"{"state":{}}"#,             // missing version
+            r#"{"v":1}"#,                  // missing state
+            r#"{"v":1,"state":null}"#,     // null state
+            r#"{"v":1,"state":["a"]}"#,    // non-object state
+            r#"[1,{"a":1}]"#,              // non-object root
+            r#""{\"v\":1,\"state\":{}}""#, // double-encoded envelope
+            "not valid json",
+            "",
+        ] {
+            assert_eq!(decode_state(raw), None, "must reject {raw}");
+        }
+    }
+
+    #[test]
+    fn key_prefix_is_short_and_never_panics() {
+        let key = random_key_str();
+        assert_eq!(key_prefix(&key), &key[..8]);
+        assert_eq!(key_prefix("abc"), "abc");
+        assert_eq!(key_prefix(""), "");
+        // Byte 8 falls inside a multi-byte char: must neither panic nor fall
+        // back to the whole (full-length) input.
+        let non_ascii = "aéééééééééééééééééé";
+        let prefix = key_prefix(non_ascii);
+        assert_eq!(prefix.chars().count(), 8);
+        assert!(non_ascii.starts_with(prefix));
+    }
+
+    /// Non-envelope rows (every row written by <= 0.5.x among them) are dead:
+    /// `load()` returns no session and deletes the row.
+    #[actix_web::test]
+    async fn load_rejects_and_deletes_non_envelope_rows() {
+        for raw in [
+            legacy_authenticated_row(),
+            r#"{"sub":"abc"}"#.to_owned(),
+            r#"{"v":2,"state":{}}"#.to_owned(),
+            r#"{"v":1,"state":null}"#.to_owned(),
+            "not valid json".to_owned(),
+        ] {
+            let repo = Arc::new(InMemoryRepo::new());
+            let key_str = random_key_str();
+            seed_raw(&repo, &key_str, &raw);
+            let store = DbSessionStore::from_arc(repo.clone());
+
+            let loaded = store
+                .load(&SessionKey::try_from(key_str.clone()).unwrap())
+                .await;
+            assert!(matches!(loaded, Ok(None)), "{raw}: must load as no session");
+            assert!(
+                repo.get_row(&key_str).is_none(),
+                "{raw}: row must be deleted"
+            );
+            assert_eq!(repo.get_count(), 1, "{raw}");
+            assert_eq!(repo.delete_count(), 1, "{raw}");
+        }
+    }
+
+    /// Positive control for the rejection test above: the same kind of
+    /// authenticated state, written in the versioned format, loads.
+    #[actix_web::test]
+    async fn load_accepts_an_envelope_row() {
+        let repo = Arc::new(InMemoryRepo::new());
+        let key_str = random_key_str();
+        let state = authenticated_state();
+        repo.seed_state(&key_str, &state, Utc::now() + chrono::Duration::hours(1));
+        let store = DbSessionStore::from_arc(repo.clone());
+
+        let loaded = store
+            .load(&SessionKey::try_from(key_str).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(loaded, Some(state));
+    }
+
+    #[actix_web::test]
+    async fn load_non_envelope_row_with_failing_delete_still_returns_none() {
+        let repo = Arc::new(FailingDeleteRepo::new());
+        let key_str = random_key_str();
+        repo.inner.seed(SessionRecord {
+            session_key: key_str.clone(),
+            state: legacy_authenticated_row(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        });
+        let store = DbSessionStore::from_arc(repo.clone());
+
+        crate::test_support::init_log_capture();
+        let loaded = store
+            .load(&SessionKey::try_from(key_str.clone()).unwrap())
+            .await;
+        assert!(
+            matches!(loaded, Ok(None)),
+            "a failed delete must not fail the load"
+        );
+
+        let lines = crate::test_support::captured_logs(key_prefix(&key_str));
+        assert!(
+            lines.iter().any(|l| l.contains("simulated delete failure")),
+            "the failed delete must be logged: {lines:?}"
+        );
+        assert!(crate::test_support::captured_logs(&key_str).is_empty());
+    }
+
+    #[actix_web::test]
+    async fn save_persists_the_envelope() {
+        let repo = Arc::new(InMemoryRepo::new());
+        let store = DbSessionStore::from_arc(repo.clone());
+        let state = authenticated_state();
+
+        let key = store.save(state.clone(), &ttl_one_hour()).await.unwrap();
+
+        let row = repo.get_row(key.as_ref()).unwrap();
+        let parsed: Value = serde_json::from_str(&row.state).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({"v": 1, "state": Value::Object(state)})
+        );
+    }
+
+    /// The token-free missing-row fallback in `update()` must write the
+    /// envelope too, or the freshly minted row is deleted on its next load and
+    /// multi-tab login breaks.
+    #[actix_web::test]
+    async fn update_missing_row_fallback_inserts_a_loadable_envelope_row() {
+        let repo = Arc::new(InMemoryRepo::new());
+        let store = DbSessionStore::from_arc(repo.clone());
+        let stale = SessionKey::try_from(random_key_str()).unwrap();
+
+        let new_key = store
+            .update(stale, pre_auth_state(), &ttl_one_hour())
+            .await
+            .unwrap();
+
+        assert_eq!(repo.insert_count(), 1);
+        let loaded = store.load(&new_key).await.unwrap();
+        assert_eq!(loaded, Some(pre_auth_state()));
+    }
+
+    /// A write rejected by the dead-session check reaches neither
+    /// `repo.update()` nor `repo.insert()`.
+    #[actix_web::test]
+    async fn update_past_absolute_lifetime_performs_no_writes() {
+        let repo = Arc::new(InMemoryRepo::new());
+        let store = DbSessionStore::from_arc(repo.clone()).with_max_lifetime_secs(3600);
+        let key_str = random_key_str();
+        let mut state = token_bearing_state();
+        state.insert(
+            session_state::LOGIN_AT.to_string(),
+            Value::from(Utc::now().timestamp() - 7200),
+        );
+        repo.seed_state(&key_str, &state, Utc::now() + chrono::Duration::hours(1));
+        let state_within = state.clone();
+
+        store
+            .update(
+                SessionKey::try_from(key_str.clone()).unwrap(),
+                state,
+                &ttl_one_hour(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(repo.update_count(), 0);
+        assert_eq!(repo.insert_count(), 0);
+        assert!(repo.get_row(&key_str).is_none(), "dead row must be deleted");
+
+        // Positive control: the same state within a longer lifetime is written.
+        repo.seed_state(
+            &key_str,
+            &state_within,
+            Utc::now() + chrono::Duration::hours(1),
+        );
+        let store = DbSessionStore::from_arc(repo.clone()).with_max_lifetime_secs(10_800);
+        store
+            .update(
+                SessionKey::try_from(key_str.clone()).unwrap(),
+                state_within,
+                &ttl_one_hour(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repo.update_count(), 1);
+        assert_eq!(repo.insert_count(), 0);
+    }
+
+    /// Manual pre-release check (design D6): encode/decode cost of a realistic
+    /// authenticated state with three 1–2 KB tokens. Run with
+    /// `cargo test --release store::tests::encode_decode_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing measurement, run manually in --release"]
+    fn encode_decode_timing() {
+        const ITERATIONS: u32 = 20_000;
+        let mut state = authenticated_state();
+        state.insert("name".to_string(), Value::from("Alice Example"));
+        for (key, len) in [
+            (session_state::ACCESS_TOKEN, 1_200),
+            (session_state::REFRESH_TOKEN, 1_000),
+            (session_state::ID_TOKEN, 2_000),
+        ] {
+            state.insert(key.to_string(), Value::from("x".repeat(len)));
+        }
+        let raw = encode_state(&state).unwrap();
+
+        let start = std::time::Instant::now();
+        for _ in 0..ITERATIONS {
+            std::hint::black_box(encode_state(std::hint::black_box(&state)).unwrap());
+        }
+        let encode = start.elapsed() / ITERATIONS;
+
+        let start = std::time::Instant::now();
+        for _ in 0..ITERATIONS {
+            std::hint::black_box(decode_state(std::hint::black_box(&raw)).unwrap());
+        }
+        let decode = start.elapsed() / ITERATIONS;
+
+        println!(
+            "row {} bytes: encode {encode:?}/op, decode {decode:?}/op",
+            raw.len()
+        );
+    }
+
+    // -- Repository call counts per simulated request ---------------------------
+
+    /// Fixed expiry, unchanged authenticated session: actix only calls `load()`.
+    #[actix_web::test]
+    async fn call_counts_fixed_expiry_request() {
+        let repo = Arc::new(InMemoryRepo::new());
+        let key_str = random_key_str();
+        seed_authenticated_row(&repo, &key_str, chrono::Duration::hours(1));
+        let store = DbSessionStore::from_arc(repo.clone());
+
+        store
+            .load(&SessionKey::try_from(key_str).unwrap())
+            .await
+            .unwrap()
+            .expect("live row must load");
+
+        assert_eq!(repo.get_count(), 1);
+        assert_eq!(
+            (
+                repo.update_count(),
+                repo.touch_count(),
+                repo.insert_count(),
+                repo.delete_count()
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+
+    /// Sliding expiry, unchanged authenticated session within the coalescing
+    /// window: `load()` + `update_ttl()` = two reads, no write.
+    #[actix_web::test]
+    async fn call_counts_sliding_coalesced_request() {
+        let repo = Arc::new(InMemoryRepo::new());
+        let key_str = random_key_str();
+        seed_authenticated_row(&repo, &key_str, chrono::Duration::hours(1));
+        let store = DbSessionStore::from_arc(repo.clone());
+        let key = SessionKey::try_from(key_str).unwrap();
+
+        store.load(&key).await.unwrap().expect("live row must load");
+        store.update_ttl(&key, &ttl_one_hour()).await.unwrap();
+
+        assert_eq!(repo.get_count(), 2);
+        assert_eq!(repo.touch_count(), 0);
+        assert_eq!(
+            (
+                repo.update_count(),
+                repo.insert_count(),
+                repo.delete_count()
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    /// Sliding expiry, pre-auth session: never renewed.
+    #[actix_web::test]
+    async fn call_counts_sliding_pre_auth_request() {
+        let repo = Arc::new(InMemoryRepo::new());
+        let key_str = random_key_str();
+        repo.seed_state(
+            &key_str,
+            &pre_auth_state(),
+            Utc::now() + chrono::Duration::seconds(30),
+        );
+        let store = DbSessionStore::from_arc(repo.clone());
+        let key = SessionKey::try_from(key_str).unwrap();
+
+        store.load(&key).await.unwrap().expect("live row must load");
+        store.update_ttl(&key, &ttl_twelve_hours()).await.unwrap();
+
+        assert_eq!(repo.get_count(), 2);
+        assert_eq!(repo.touch_count(), 0);
+        assert_eq!(
+            (
+                repo.update_count(),
+                repo.insert_count(),
+                repo.delete_count()
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    // -- Logging ----------------------------------------------------------------
+
+    /// The dead-row paths log at most a short key prefix — never the full
+    /// session id, the state, a token, or serde's error text (which echoes
+    /// the offending value).
+    #[actix_web::test]
+    async fn dead_row_logs_contain_no_session_id_state_or_token() {
+        crate::test_support::init_log_capture();
+        let token = format!("at-secret-{}", random_key_str());
+        let raw = serde_json::json!({
+            session_state::SUB: "\"user-42\"",
+            session_state::ACCESS_TOKEN: format!("\"{token}\""),
+            "v": "1",
+        })
+        .to_string();
+
+        let repo = Arc::new(InMemoryRepo::new());
+        let store = DbSessionStore::from_arc(repo.clone());
+        let load_key = random_key_str();
+        let ttl_key = random_key_str();
+        seed_raw(&repo, &load_key, &raw);
+        seed_raw(&repo, &ttl_key, &raw);
+
+        store
+            .load(&SessionKey::try_from(load_key.clone()).unwrap())
+            .await
+            .unwrap();
+        store
+            .update_ttl(
+                &SessionKey::try_from(ttl_key.clone()).unwrap(),
+                &ttl_one_hour(),
+            )
+            .await
+            .unwrap();
+
+        // Invalid JSON: the one fixture for which serde produces error text.
+        let json_key = random_key_str();
+        seed_raw(&repo, &json_key, "{\"sub\": not json");
+        store
+            .load(&SessionKey::try_from(json_key.clone()).unwrap())
+            .await
+            .unwrap();
+
+        for key in [&load_key, &ttl_key, &json_key] {
+            // Only this test's lines: other tests log concurrently.
+            let lines = crate::test_support::captured_logs(key_prefix(key));
+            assert!(!lines.is_empty(), "the dead-row path must log a warning");
+            for line in &lines {
+                for needle in [key.as_str(), &token, "user-42", "{", "line 1 column"] {
+                    assert!(!line.contains(needle), "{needle:?} leaked into: {line}");
+                }
+            }
+        }
+        // The random token and the full keys appear in no captured line at all.
+        for needle in [&load_key, &ttl_key, &json_key, &token] {
+            assert!(crate::test_support::captured_logs(needle).is_empty());
+        }
     }
 }

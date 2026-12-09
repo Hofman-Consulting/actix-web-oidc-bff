@@ -111,7 +111,10 @@ XORs and the GHASH key (forgery).
 
 This crate is on the vulnerable path in principle: actix-session's default
 `CookieContentSecurity::Private` seals the session cookie with `PrivateJar`,
-and `session_middleware()` keeps that default. No fixed release is reachable:
+and `session_middleware()` keeps that default (for `CookieSessionStore`, and
+for consumers still pairing it with `DbSessionStore`).
+`db_session_middleware()` (0.6.0+) signs instead (`Signed`, HMAC, no nonce)
+and is off this path entirely. No fixed release is reachable:
 the fix is in cookie 0.18.3, but actix-web 4.20.0 (newest as of 2026-12-04)
 still depends on cookie 0.16, so `cargo update` cannot move it.
 
@@ -128,7 +131,8 @@ each child. Condition 2 (RNG used before the fork) is easy to meet:
 Impact if the premise breaks: critical with `CookieSessionStore` (the sealed
 value is the whole session state, so known plaintext + the GHASH key lets an
 attacker forge any session, e.g. another user's `sub`); negligible with
-`DbSessionStore` (the sealed value is a random session id). Consumers see
+`session_middleware()` + `DbSessionStore` (the sealed value is a random
+session id); none with `db_session_middleware()` (nothing is sealed). Consumers see
 this advisory without this file (deny.toml is not published); README
 "Security notes" carries the consumer-facing version.
 

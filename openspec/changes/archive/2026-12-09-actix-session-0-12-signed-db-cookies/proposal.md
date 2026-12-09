@@ -27,7 +27,9 @@ forcing two logouts.
   user's sessions") must change the path to `state->'state'->>'sub'`.
 - New `db_session_middleware(store: DbSessionStore<R>, cfg: &OidcBffConfig)`:
   same hardening as `session_middleware`, but with
-  `CookieContentSecurity::Signed` (HMAC, no nonce). Its parameter type only
+  `CookieContentSecurity::Signed` (HMAC, no nonce), keyed with an
+  HKDF-derived subkey of the session key so that cookies a consumer signs
+  with the session key are not valid session cookies. Its parameter type only
   accepts `DbSessionStore`, so the crate's constructors can never produce a
   signed-only `CookieSessionStore` cookie (which would put tokens in the
   browser as readable base64). The re-exported `actix_session` builder remains
