@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-11
+
 > **Breaking.** Every `DbSessionStore` user is logged out once. Deploy with a
 > drain (not a rolling deploy) and delete all session rows at the drain; see
 > the README's "Upgrading to 0.6".
@@ -57,7 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New direct dependencies `hkdf` 0.12 and `sha2` 0.10, both already in the
   dependency tree via `cookie`.
 - Lockfile: `serde` / `serde_core` / `serde_derive` 1.0.229 (yanked) →
-  1.0.230.
+  1.0.230, and `ecdsa` 0.17.0 (yanked) → 0.17.1.
 
 ## [0.5.2] - 2026-12-04
 
@@ -473,7 +475,8 @@ reach the browser.
 - Configuration from `OIDC_*` environment variables via
   `OidcBffConfig::from_env`.
 
-[Unreleased]: https://github.com/Hofman-Consulting/actix-web-oidc-bff/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/Hofman-Consulting/actix-web-oidc-bff/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Hofman-Consulting/actix-web-oidc-bff/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/Hofman-Consulting/actix-web-oidc-bff/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Hofman-Consulting/actix-web-oidc-bff/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Hofman-Consulting/actix-web-oidc-bff/compare/v0.4.1...v0.5.0
