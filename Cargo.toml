@@ -35,5 +35,5 @@ base64 = "0.23"
 # HKDF subkey for signed DB session cookies (db_session_middleware). Both are
 # already in the tree via actix-web's `cookie` 0.16; pinned to the same majors.
 hkdf = "0.12"
-sha2 = "0.10"
+sha2 = "0.11"
 log = "0.4"
