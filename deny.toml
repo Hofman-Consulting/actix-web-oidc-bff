@@ -115,8 +115,11 @@ and `session_middleware()` keeps that default (for `CookieSessionStore`, and
 for consumers still pairing it with `DbSessionStore`).
 `db_session_middleware()` (0.6.0+) signs instead (`Signed`, HMAC, no nonce)
 and is off this path entirely. No fixed release is reachable:
-the fix is in cookie 0.18.3, but actix-web 4.20.0 (newest as of 2026-12-04)
-still depends on cookie 0.16, so `cargo update` cannot move it.
+the fix is in cookie 0.18.3, but `actix_web::cookie` is still cookie 0.16.
+actix-web 4.24.0 (2026-12-17) added an opt-in `cookies-0_18` feature that
+pulls cookie 0.18 in *alongside* 0.16, but actix-session (0.12.2, newest as
+of 2026-12-20) enables only `cookies`, so `SessionMiddleware` still seals
+with 0.16 and `cargo update` cannot move it.
 
 Not exploitable here, because of thread-locality (advisory condition 3):
 only private cookies sealed *on the thread that called fork()* repeat nonces;
@@ -137,8 +140,9 @@ this advisory without this file (deny.toml is not published); README
 "Security notes" carries the consumer-facing version.
 
 Re-evaluate:
-  - when actix-web / actix-session move to cookie >= 0.18.3 — drop this entry
-    and upgrade. `actix_web::cookie::Key` is in this crate's public API
+  - when actix-session seals with cookie >= 0.18.3 (e.g. by adopting
+    actix-web's `cookies-0_18` feature, or a cookie-0.18 `actix_web::cookie`)
+    — drop this entry and upgrade. `actix_web::cookie::Key` is in this crate's public API
     (`session_key(..)`), so this likely arrives with actix-web 5 and is a
     breaking change for consumers, as with h2. The advisory patches only
     >= 0.18.3; there is no 0.16 backport to watch for; OR
