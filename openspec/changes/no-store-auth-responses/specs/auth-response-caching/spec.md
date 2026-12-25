@@ -10,9 +10,10 @@ stored by a browser or an intermediary cache.
 Every response built by the crate's login handler (including
 consumer-registered login variants), callback handler, logout handler and
 identity handler SHALL carry the header `Cache-Control: no-store`, on success
-and on failure. Responses produced by the web framework before a handler
-runs — a query string that cannot be parsed, missing application data, a
-session-store failure — are outside this requirement.
+and on failure. Responses produced by the web framework itself — a
+query string that cannot be parsed, missing application data, a wrong HTTP
+method, a session-store failure before or after the handler — are outside this
+requirement.
 
 #### Scenario: Identity response
 - **WHEN** an authenticated user requests the identity route

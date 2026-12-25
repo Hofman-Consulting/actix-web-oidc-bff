@@ -7,7 +7,7 @@ This does not keep the ID token out of browser history or provider logs once the
 ## What Changes
 
 - Every response built by the crate's four handlers (login and login variants, callback, logout, me) carries `Cache-Control: no-store`.
-- Responses the framework produces before a handler runs (a malformed query string, missing application data, a session-store failure) are not covered.
+- Responses the framework builds itself (a malformed query string, missing application data, a wrong HTTP method, a session-store failure before or after the handler) are not covered.
 - Every `BffError` response carries it too, which also covers the 401 the `Auth` extractor produces on consumer routes.
 - No change to status codes, bodies or other headers.
 

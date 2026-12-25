@@ -1,4 +1,5 @@
 use actix_session::Session;
+use actix_web::http::header::{self, HeaderValue};
 use actix_web::{web, HttpRequest, HttpResponse};
 use openidconnect::url::Url;
 use openidconnect::{core::CoreRevocableToken, AccessToken, RefreshToken, RevocationUrl};
@@ -78,8 +79,12 @@ pub async fn logout(
 
     // 6. Respond.
     match end_session_url {
-        Some(url) => Ok(HttpResponse::Ok().json(json!({ "idp_logout_url": url }))),
-        None => Ok(HttpResponse::NoContent().finish()),
+        Some(url) => Ok(HttpResponse::Ok()
+            .insert_header((header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
+            .json(json!({ "idp_logout_url": url }))),
+        None => Ok(HttpResponse::NoContent()
+            .insert_header((header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
+            .finish()),
     }
 }
 

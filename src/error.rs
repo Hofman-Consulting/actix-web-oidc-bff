@@ -1,3 +1,4 @@
+use actix_web::http::header::{self, HeaderValue};
 use actix_web::{http::StatusCode, HttpResponse, ResponseError};
 use serde_json::json;
 use thiserror::Error;
@@ -5,7 +6,8 @@ use thiserror::Error;
 /// Errors surfaced by the BFF auth flow.
 ///
 /// Kept deliberately small and free of any consumer-crate coupling. Maps to
-/// RFC 9457 Problem JSON responses via [`ResponseError`].
+/// RFC 9457 Problem JSON responses via [`ResponseError`], always with
+/// `Cache-Control: no-store`.
 #[derive(Error, Debug)]
 pub enum BffError {
     /// Client-supplied input was invalid (bad `return_to`, missing code/state,
@@ -40,6 +42,7 @@ impl ResponseError for BffError {
 
         HttpResponse::build(status)
             .insert_header(("Content-Type", "application/problem+json"))
+            .insert_header((header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
             .json(json!({
                 "type": "about:blank",
                 "title": status.canonical_reason().unwrap_or("Error"),
@@ -74,6 +77,23 @@ mod tests {
             BffError::Internal.status_code(),
             actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    /// Every variant: exactly one `Cache-Control: no-store`, content type kept.
+    #[test]
+    fn every_variant_is_no_store_problem_json() {
+        for err in [
+            BffError::BadRequest("x".to_string()),
+            BffError::Unauthorized,
+            BffError::Internal,
+        ] {
+            let case = format!("{err:?}");
+            let resp = to_response(err);
+            let cache: Vec<_> = resp.headers().get_all("cache-control").collect();
+            assert_eq!(cache, ["no-store"], "{case}");
+            let content_type: Vec<_> = resp.headers().get_all("content-type").collect();
+            assert_eq!(content_type, ["application/problem+json"], "{case}");
+        }
     }
 
     #[actix_web::test]

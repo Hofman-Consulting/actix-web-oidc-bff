@@ -1,3 +1,4 @@
+use actix_web::http::header::{self, HeaderValue};
 use actix_web::HttpResponse;
 use serde_json::json;
 
@@ -15,12 +16,14 @@ use crate::extractor::Auth;
 /// Tokens and extra claims are intentionally never included; consumers that
 /// need them must read the session server-side.
 pub async fn me(auth: Auth) -> Result<HttpResponse, BffError> {
-    Ok(HttpResponse::Ok().json(json!({
-        "sub":   auth.subject,
-        "iss":   auth.issuer,
-        "email": auth.email,
-        "name":  auth.name,
-    })))
+    Ok(HttpResponse::Ok()
+        .insert_header((header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
+        .json(json!({
+            "sub":   auth.subject,
+            "iss":   auth.issuer,
+            "email": auth.email,
+            "name":  auth.name,
+        })))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────

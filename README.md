@@ -773,6 +773,15 @@ same way: drain and delete all rows again.
 - **Encrypt the session store at rest.** With `DbSessionStore`, the session
   state (which includes bearer tokens) is stored as JSON in *your*
   repository — treat it as secret material.
+- **Auth responses are never cached.** Every response the crate builds, success
+  or error, carries `Cache-Control: no-store`: the login (including
+  [login variants](#login-variants)), callback, logout and `/auth/me` handlers,
+  and the `Auth` extractor's rejections on your own routes. It does **not**
+  cover your own handlers' successful responses, even when they take `Auth`, so
+  set the header yourself on anything user-specific. It also does not cover
+  responses `actix-web` or `actix-session` builds itself: an unparseable query
+  string, missing app data, a wrong HTTP method, or a session-store failure
+  before or after the handler.
 - **`return_to` validation** rejects anything that isn't a printable-ASCII
   absolute path under the configured prefix, plus `//`, `\`, and `:/`
   sequences (protocol-relative, backslash-normalization, and scheme attacks).

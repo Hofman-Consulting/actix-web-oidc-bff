@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use actix_session::Session;
+use actix_web::http::header::{self, HeaderValue};
 use actix_web::{web, HttpRequest, HttpResponse};
 use openidconnect::{
     core::CoreJsonWebKey, url::form_urlencoded, AuthorizationCode, IdTokenVerifier, Nonce,
@@ -592,6 +593,7 @@ pub async fn callback(
 
     Ok(HttpResponse::Found()
         .append_header(("Location", location.as_ref()))
+        .insert_header((header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
         .finish())
 }
 

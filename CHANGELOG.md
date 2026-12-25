@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Every response the crate builds now carries `Cache-Control: no-store`**:
+  the login (including `login_route(..)` variants), callback, logout and
+  `/auth/me` responses, and every `BffError` response, including the `Auth`
+  extractor's rejections on your own routes. Identity claims, the `id_token_hint`
+  in the logout URL and the `state`/`nonce` in the login redirect are no longer
+  left to a browser's or proxy's default caching. No configuration or API
+  change.
+
 ## [0.6.0] - 2026-12-11
 
 > **Breaking.** Every `DbSessionStore` user is logged out once. Deploy with a

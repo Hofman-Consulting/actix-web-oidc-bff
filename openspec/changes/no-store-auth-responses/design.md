@@ -11,7 +11,7 @@ See proposal.md — Why. Responses are built in five places: the four handlers a
 - `Pragma: no-cache` / `Expires` for HTTP/1.0 caches.
 - Other response-hardening headers (`Referrer-Policy`, `X-Content-Type-Options`) — worth a separate look, not this change.
 - Controlling caching of the consumer's own authenticated responses.
-- Responses the framework builds before a handler runs: actix-web's 400 for an unparseable query (for example a duplicated `code`), its 500 for missing `web::Data`, and actix-session's 500 on a store error. None of these is heuristically cacheable. A `QueryConfig` error handler in `configure()` would cover the first, but not consumer-mounted login variants.
+- Responses the framework builds itself: actix-web's 400 for an unparseable query (for example a duplicated `code`), its 500 for missing `web::Data`, its empty 405 for a wrong method, and actix-session's 500 on a store error (a load failure before the handler, or a write failure after it, which replaces the handler's response). None of these carries identity data or tokens. A `QueryConfig` error handler in `configure()` would cover the first, but not consumer-mounted login variants.
 
 ## Decisions
 

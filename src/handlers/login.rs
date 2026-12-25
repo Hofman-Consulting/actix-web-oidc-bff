@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use actix_session::Session;
+use actix_web::http::header::{self, HeaderValue};
 use actix_web::{web, HttpResponse};
 use openidconnect::{core::CoreAuthenticationFlow, CsrfToken, Nonce, PkceCodeChallenge, Scope};
 use serde::Deserialize;
@@ -566,6 +567,7 @@ async fn login_impl(
 
     Ok(HttpResponse::Found()
         .append_header(("Location", auth_url.as_str()))
+        .insert_header((header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
         .finish())
 }
 
