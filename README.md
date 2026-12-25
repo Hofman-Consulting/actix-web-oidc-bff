@@ -776,6 +776,10 @@ same way: drain and delete all rows again.
 - **`return_to` validation** rejects anything that isn't a printable-ASCII
   absolute path under the configured prefix, plus `//`, `\`, and `:/`
   sequences (protocol-relative, backslash-normalization, and scheme attacks).
+  In the path (before the first `?` or `#`) it also rejects `.` and `..`
+  segments, including their `%2e` spellings, and `%2f`, `%5c`, `%25`, `%3b`, `;`
+  and malformed percent-escapes, which a proxy can turn into a dot-segment.
+  `return_to_prefix` must satisfy the same rules, or `build()` fails.
 - **Logout CSRF** is mitigated via `Sec-Fetch-Site` (modern browsers) with
   `Origin`/`Referer` origin comparison as fallback, measured against the
   origin of the URL passed to `redirect_url(..)`.

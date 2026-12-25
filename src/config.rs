@@ -1528,6 +1528,28 @@ mod tests {
     }
 
     #[test]
+    fn return_to_prefix_dot_segment_or_proxy_separator_rejected() {
+        for bad in [
+            "/app/../x",
+            "/app/..",
+            "/app;x",
+            "/app%3bx",
+            "/app%2fx",
+            "/app/%2e",
+            "/app%5cx",
+            "/app%25x",
+            "/app%",
+        ] {
+            let err = test_config_builder()
+                .return_to_prefix(bad)
+                .build()
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} must be rejected"));
+            assert!(matches!(err, super::ConfigError::InvalidReturnToPrefix(_)));
+        }
+    }
+
+    #[test]
     fn return_to_prefix_slash_accepted() {
         test_config_builder().return_to_prefix("/").build().unwrap();
     }

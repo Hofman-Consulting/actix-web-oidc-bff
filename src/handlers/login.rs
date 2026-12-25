@@ -44,6 +44,16 @@ pub const MAX_RETURN_TO_LEN: usize = 512;
 /// - Must NOT contain `\` — browsers normalize backslashes to slashes in
 ///   redirect targets, so `/\evil.com` would become `//evil.com`
 /// - Must NOT contain `:/` (scheme attack, e.g. `javascript:/`, `https:/`)
+/// - The path (everything before the first `?` or `#`) must NOT contain a `.`
+///   or `..` segment, with either dot also written as `%2e` — browsers resolve
+///   these, so `/app/../admin` would leave the prefix `/app`
+/// - The path must NOT contain `%2f`, `%5c`, `%25`, `%3b` (in either letter
+///   case), `;`, or a `%` that does not start a valid escape — a proxy or
+///   application server may decode or strip them and end up with a dot-segment,
+///   as in `/app/..;/admin`
+///
+/// `return_to` is checked exactly as passed in, without decoding it. The login
+/// handler passes the query parameter after its one regular percent-decode.
 pub fn validate_return_to(return_to: &str, prefix: &str) -> bool {
     if return_to.is_empty() || return_to.len() > MAX_RETURN_TO_LEN {
         return false;
@@ -72,7 +82,47 @@ pub fn validate_return_to(return_to: &str, prefix: &str) -> bool {
     if return_to.contains(":/") {
         return false;
     }
-    true
+    !path_may_escape_prefix(return_to)
+}
+
+/// Whether the path part of `target` contains something a browser, or a proxy
+/// behind it, may resolve to a location outside the path's own prefix: a
+/// dot-segment, or an encoded separator, encoded or stray `%`, or plain or
+/// encoded `;` that can turn into one. The query and fragment are ignored.
+///
+/// Shared by [`validate_return_to`] and the callback's final redirect guard.
+pub(crate) fn path_may_escape_prefix(target: &str) -> bool {
+    // Trailing spaces are stripped from a header value before the browser
+    // resolves it, which would turn a final `".. "` segment into `..`.
+    let target = target.trim_end_matches(' ');
+    let path = target.find(['?', '#']).map_or(target, |end| &target[..end]);
+
+    path.contains(';')
+        || path.split('/').any(is_dot_segment)
+        || path.split('%').skip(1).any(is_unsafe_escape)
+}
+
+/// Whether the percent-escape starting with `after_percent` is malformed or
+/// decodes to `/`, `\`, `%` or `;`.
+///
+/// Malformed escapes count because a lenient decoder keeps the stray `%`:
+/// `%%32%65` becomes `%2e`, and a dot after a second decode.
+fn is_unsafe_escape(after_percent: &str) -> bool {
+    match after_percent.as_bytes() {
+        [b'2', b'f' | b'F' | b'5', ..] | [b'3', b'b' | b'B', ..] | [b'5', b'c' | b'C', ..] => true,
+        [hi, lo, ..] => !(hi.is_ascii_hexdigit() && lo.is_ascii_hexdigit()),
+        _ => true,
+    }
+}
+
+/// Whether a browser treats `segment` as `.` or `..`, counting `%2e` as a dot.
+fn is_dot_segment(segment: &str) -> bool {
+    fn strip_dot(s: &str) -> Option<&str> {
+        [".", "%2e", "%2E"]
+            .into_iter()
+            .find_map(|dot| s.strip_prefix(dot))
+    }
+    strip_dot(segment).is_some_and(|rest| rest.is_empty() || strip_dot(rest) == Some(""))
 }
 
 // ── Extra authorization-request parameters ──────────────────────────────────────
@@ -948,6 +998,191 @@ mod tests {
             validate_return_to("/app/hello%20world", "/app"),
             "/app/hello%20world must be accepted under prefix /app"
         );
+    }
+
+    // ── Dot-segments and proxy-reinterpreted separators ──────────────────────
+
+    /// `/app/../admin` starts with the prefix but resolves outside it.
+    #[test]
+    fn rejects_parent_segment_escaping_the_prefix() {
+        assert!(!validate_return_to("/app/../admin", "/app"));
+    }
+
+    /// Every spelling a browser resolves as a dot-segment, mid-path and
+    /// trailing.
+    #[test]
+    fn rejects_dot_segments_in_every_spelling() {
+        for segment in [
+            ".", "%2e", "%2E", "..", ".%2e", ".%2E", "%2e.", "%2E.", "%2e%2e", "%2e%2E", "%2E%2e",
+            "%2E%2E",
+        ] {
+            for bad in [
+                format!("/app/{segment}/admin"),
+                format!("/app/{segment}"),
+                format!("/app/{segment}?x=1"),
+                format!("/app/{segment}#x"),
+            ] {
+                assert!(
+                    !validate_return_to(&bad, "/app"),
+                    "{bad:?} must be rejected"
+                );
+            }
+        }
+    }
+
+    /// Trailing whitespace is stripped from a header value before the browser
+    /// resolves it, so `"/app/.. "` is `/app/..` by the time it matters.
+    #[test]
+    fn rejects_trailing_dot_segment_padded_with_spaces() {
+        for bad in ["/app/.. ", "/app/.  ", "/app/%2e%2e "] {
+            assert!(!validate_return_to(bad, "/app"), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn accepts_dots_that_are_not_segments() {
+        for ok in [
+            "/app/file.txt",
+            "/app/v1..2/x",
+            "/app/.well-known/x",
+            "/app/...",
+            "/app/%2e%2e%2e/x",
+            "/app/..x/y",
+            "/app/page?next=../x",
+            "/app/page?next=/../x",
+            "/app/x#../y",
+            "/app/x#/../y",
+        ] {
+            assert!(validate_return_to(ok, "/app"), "{ok:?} must be accepted");
+        }
+    }
+
+    /// Harmless to a browser, but a proxy or application server behind it may
+    /// decode or strip these and produce a dot-segment one hop later.
+    #[test]
+    fn rejects_separators_a_proxy_may_reinterpret() {
+        for bad in [
+            "/app/..%2fadmin",
+            "/app/..%2Fadmin",
+            "/app/..%5cadmin",
+            "/app/..%5Cadmin",
+            "/app/%252e%252e/admin",
+            "/app/..;/admin",
+            "/app/..%3b/admin",
+            "/app/..%3B/admin",
+            "/app/page;v=1",
+            "/app/page%2f",
+        ] {
+            assert!(!validate_return_to(bad, "/app"), "{bad:?} must be rejected");
+        }
+    }
+
+    /// A lenient decoder keeps a stray `%` and decodes what follows, so
+    /// `%%32%65` becomes `%2e` and a second decode makes it a dot.
+    #[test]
+    fn rejects_malformed_percent_escapes_in_the_path() {
+        for bad in [
+            "/app/%%32%65%%32%65/admin",
+            "/app/%2%65%2%65/admin",
+            "/app/..%%32%66admin",
+            "/app/100%",
+            "/app/a%2",
+            "/app/a%zz",
+            "/app/a%2?x=1",
+        ] {
+            assert!(!validate_return_to(bad, "/app"), "{bad:?} must be rejected");
+        }
+        for ok in ["/app/caf%C3%a9", "/app/page?discount=100%", "/app/page#5%x"] {
+            assert!(validate_return_to(ok, "/app"), "{ok:?} must be accepted");
+        }
+    }
+
+    #[test]
+    fn accepts_proxy_separators_outside_the_path() {
+        for ok in [
+            "/app/page?a=b;c=d&next=%2Fx",
+            "/app/page?v=%5c%25%3b",
+            "/app/page#a;b",
+            "/app/page#%2f%5C%25",
+        ] {
+            assert!(validate_return_to(ok, "/app"), "{ok:?} must be accepted");
+        }
+    }
+
+    /// Runs `GET /auth/login` with a raw query string, so the values go
+    /// through the same single percent-decode as a real request.
+    async fn login_with_raw_query(
+        raw_query: &str,
+    ) -> (
+        Result<actix_web::HttpResponse, crate::error::BffError>,
+        actix_session::Session,
+    ) {
+        let session = TestRequest::default().to_http_request().get_session();
+        let cfg = crate::config::test_config_builder()
+            .return_to_prefix("/app")
+            .build()
+            .unwrap();
+        let result = login(
+            session.clone(),
+            web::Query::from_query(raw_query).unwrap(),
+            test_rp(),
+            web::Data::new(cfg),
+        )
+        .await;
+        (result, session)
+    }
+
+    #[actix_web::test]
+    async fn login_rejects_return_to_escaping_the_prefix() {
+        for raw_query in [
+            "return_to=/app/../admin",
+            "return_to=/app/..",
+            "return_to=/app/./page",
+            // Decoded once by `web::Query`, to `..` and `%2e%2e` respectively.
+            "return_to=/app/%2e%2e/admin",
+            "return_to=/app/%252e%252e/admin",
+            "return_to=/app/..%252fadmin",
+            "return_to=/app/..;/admin",
+            "return_to=/app/..%253b/admin",
+            "return_to=/app/%25%2532%2565%25%2532%2565/admin",
+            "return_to=/app/..+",
+        ] {
+            let (result, session) = login_with_raw_query(raw_query).await;
+            let err = result.expect_err(raw_query);
+            assert_eq!(
+                actix_web::ResponseError::status_code(&err),
+                actix_web::http::StatusCode::BAD_REQUEST,
+                "{raw_query}"
+            );
+            assert!(
+                session
+                    .get::<Vec<PreAuthEntry>>(PRE_AUTH)
+                    .unwrap()
+                    .is_none(),
+                "{raw_query} must not leave a pre-auth entry"
+            );
+        }
+    }
+
+    #[actix_web::test]
+    async fn login_accepts_dots_and_separators_outside_dot_segments() {
+        for (raw_query, stored) in [
+            ("return_to=/app/v1..2/x", "/app/v1..2/x"),
+            ("return_to=/app/.well-known/x", "/app/.well-known/x"),
+            ("return_to=/app/page?next=../x", "/app/page?next=../x"),
+            (
+                "return_to=/app/page?a=b;c=d%26next=%252Fx",
+                "/app/page?a=b;c=d&next=%2Fx",
+            ),
+        ] {
+            let (result, session) = login_with_raw_query(raw_query).await;
+            assert_eq!(
+                result.expect(raw_query).status(),
+                actix_web::http::StatusCode::FOUND
+            );
+            let entries: Vec<PreAuthEntry> = session.get(PRE_AUTH).unwrap().unwrap();
+            assert_eq!(entries[0].return_to, stored);
+        }
     }
 
     // ── B-2: empty return_to defaults to prefix ───────────────────────────────

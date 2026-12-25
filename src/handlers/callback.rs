@@ -10,7 +10,7 @@ use serde::Deserialize;
 
 use crate::config::OidcBffConfig;
 use crate::error::BffError;
-use crate::handlers::login::AUTH_TIME_SKEW_SECS;
+use crate::handlers::login::{path_may_escape_prefix, AUTH_TIME_SKEW_SECS};
 use crate::oidc::{BffClient, OidcRp};
 use crate::session_state::{
     insert_or_internal, prune_expired, take_matching, ACCESS_TOKEN, CLAIM_KEYS, EMAIL, ID_TOKEN,
@@ -305,10 +305,17 @@ fn append_passthrough<'a>(return_to: &'a str, query: &str, allow: &[String]) -> 
 /// cosmetic feedback parameter, so the caller degrades to a known-good target
 /// rather than erroring the request.
 ///
+/// The one exception is a login started on a version whose
+/// `validate_return_to` accepted more: its stored `return_to` can fail here
+/// when the callback runs after the upgrade.
+///
 /// The rules mirror [`crate::validate_return_to`] rather than a weaker
 /// prefix-only variant: `//`, `\` and `:/` are rejected **anywhere** in the
 /// string, not just at the front. The encoder makes all three unreachable
-/// today — which is exactly why this must not quietly assume it.
+/// today — which is exactly why this must not quietly assume it. The
+/// dot-segment and separator rules are shared through
+/// [`path_may_escape_prefix`] and look at the path only, so percent-encoded
+/// passthrough values in the query do not trip them.
 fn is_safe_composed_redirect(target: &str) -> bool {
     target.len() <= MAX_COMPOSED_REDIRECT_LEN
         && target.starts_with('/')
@@ -316,6 +323,7 @@ fn is_safe_composed_redirect(target: &str) -> bool {
         && !target.contains('\\')
         && !target.contains(":/")
         && target.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        && !path_may_escape_prefix(target)
 }
 
 /// `GET /auth/callback` — exchanges the authorization code for tokens,
@@ -1157,6 +1165,41 @@ mod tests {
         assert!(!is_safe_composed_redirect(&too_long));
     }
 
+    /// The guard shares the path rules with `validate_return_to`.
+    #[test]
+    fn composed_redirect_guard_rejects_prefix_escapes() {
+        for bad in [
+            "/app/../admin?x=1",
+            "/app/%2e%2e/admin",
+            "/app/..;/x",
+            "/app/..%3b/x",
+            "/app/..%5cx",
+            "/app/%252e%252e/x",
+            "/app/%%32%65%%32%65/x",
+            "/app/..%2fx",
+        ] {
+            assert!(
+                !is_safe_composed_redirect(bad),
+                "{bad:?} must be rejected by the composed-redirect guard"
+            );
+        }
+    }
+
+    /// Passthrough values are appended percent-encoded to the query, where
+    /// the path rules must not apply.
+    #[test]
+    fn composed_redirect_guard_ignores_path_rules_in_the_query() {
+        for ok in [
+            "/app/page?kc_action_status=a%2Fb%3Bc",
+            "/app/page?v=%5C%25&w=../x;y#/../z",
+        ] {
+            assert!(
+                is_safe_composed_redirect(ok),
+                "{ok:?} must pass the composed-redirect guard"
+            );
+        }
+    }
+
     // ── S4.2: handler error paths (network-free — return before token exchange) ─
 
     use crate::config::OidcBffConfig;
@@ -1615,6 +1658,50 @@ mod tests {
         .expect("callback must succeed against the mock IdP");
 
         assert_eq!(location_of(&result), return_to);
+    }
+
+    /// A slot stored before `validate_return_to` rejected dot-segments must
+    /// not redirect outside the prefix: the login completes, but lands on the
+    /// configured prefix.
+    #[actix_web::test]
+    async fn successful_callback_with_unsafe_stored_return_to_falls_back_to_prefix() {
+        let nonce = "mock-nonce-prefix-escape";
+        let jwt = sign_id_token(nonce);
+        let base_url = start_mock_token_endpoint(jwt).await;
+        let metadata = metadata_for_mock_idp(&format!("{base_url}/token"));
+        let rp = web::Data::new(OidcRp::for_tests(metadata));
+        let cfg = crate::config::test_config_builder()
+            .return_to_prefix("/app")
+            .build()
+            .unwrap();
+
+        let req = TestRequest::default().to_http_request();
+        let session = req.get_session();
+        session
+            .insert(
+                PRE_AUTH,
+                vec![PreAuthEntry {
+                    state: "state-1".to_string(),
+                    pkce_verifier: "verifier".to_string(),
+                    nonce: nonce.to_string(),
+                    return_to: "/app/../admin?x=1".to_string(),
+                    started_at: chrono::Utc::now().timestamp(),
+                    max_age_secs: None,
+                }],
+            )
+            .unwrap();
+
+        let result = callback(
+            req.clone(),
+            session.clone(),
+            query(Some("test-code"), Some("state-1"), None),
+            rp,
+            web::Data::new(cfg),
+        )
+        .await
+        .expect("callback must succeed against the mock IdP");
+
+        assert_eq!(location_of(&result), "/app");
     }
 
     /// An ID token carrying an `auth_time` claim — what an IdP emits when the

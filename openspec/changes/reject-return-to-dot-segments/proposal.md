@@ -5,7 +5,7 @@
 ## What Changes
 
 - `return_to` values whose path contains a `.` or `..` segment are rejected, including the percent-encoded spellings browsers treat as dot-segments (`%2e`, `.%2E`, `%2e%2e`, …).
-- `return_to` values whose path contains an encoded slash (`%2f`), encoded backslash (`%5c`), encoded percent sign (`%25`) or a semicolon are rejected, because proxies and application servers behind the browser can turn those into dot-segments.
+- `return_to` values whose path contains an encoded slash (`%2f`), encoded backslash (`%5c`), encoded percent sign (`%25`) or a semicolon (literal or `%3b`), or a `%` that does not start a valid escape, are rejected, because proxies and application servers behind the browser can turn those into dot-segments.
 - The same rule applies to `return_to_prefix` at config build (it is validated by the same function) and to the callback's final composed-redirect guard.
 - **Behaviour tightening**: a `return_to` such as `/app/./page` or `/app/page;v=1`, previously accepted, now gets `400 invalid return_to`; a `return_to_prefix` breaking either rule now fails `build()`.
 

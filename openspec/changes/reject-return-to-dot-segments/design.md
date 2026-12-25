@@ -20,7 +20,9 @@ See proposal.md — Why. The finding comes from reading `validate_return_to`; it
 
 **D2 — Dot-segments: segment-based check on the path only.** Split the part before the first `?` or `#` on `/`; a segment is a dot-segment if, after reading each `%2e`/`%2E` as `.`, it equals `.` or `..`. No allocation: compare against the fixed spellings. Alternative: reject any `/.` substring — simpler, but rejects `/app/.well-known/x`.
 
-**D3 — Proxy separators: reject `%2f`, `%5c`, `%25` (any case) and `;` anywhere in the path part.** `%25` closes the double-decoding route (`%252e` → `%2e` → `.`). The query and fragment are left alone: callback passthrough appends percent-encoded values there, and those must keep working. The maintainer chose to reject `;` outright, accepting that a `return_to` using path parameters is refused.
+Trailing spaces are trimmed from the whole value before splitting: `validate_return_to` accepts spaces, and browsers strip trailing whitespace from a `Location` value, so `"/app/.. "` would otherwise pass and resolve to `/`. Found during implementation.
+
+**D3 — Proxy separators: reject `%2f`, `%5c`, `%25`, `%3b` (any case) and `;` anywhere in the path part.** `%3b` was added after the implementation review: a proxy that decodes `/app/..%3b/admin` hands `/app/..;/admin` to the server behind it. `%25` closes the double-decoding route (`%252e` → `%2e` → `.`). A `%` not followed by two hex digits is rejected for the same reason (also found in review): a lenient decoder keeps it, so `%%32%65` → `%2e` → `.`. The query and fragment are left alone: callback passthrough appends percent-encoded values there, and those must keep working. The maintainer chose to reject `;` outright, accepting that a `return_to` using path parameters is refused.
 
 **D4 — One `pub(crate)` helper in `src/handlers/login.rs`, called from `validate_return_to` and from `is_safe_composed_redirect` in `callback.rs`.** The two functions already duplicate the `//`, `\`, `:/` checks; this change does not merge them, but does not add a third copy of the new rules.
 

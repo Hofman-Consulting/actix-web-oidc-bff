@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **`return_to` can no longer leave `return_to_prefix` through dot-segments.**
+  `/app/../admin` passed validation for the prefix `/app`, and the browser then
+  resolved the redirect to `/admin`. The redirect stayed on the same origin, so
+  this was not an open redirect. `validate_return_to` now rejects `.` and `..`
+  segments in the path, including their `%2e` spellings. It also rejects `%2f`,
+  `%5c`, `%25`, `%3b`, `;` and malformed percent-escapes in the path, which a
+  proxy or application server can turn into a dot-segment. The callback
+  checks the final redirect target against the same rules and falls back to
+  `return_to_prefix`.
+
+### Changed
+
+- A `return_to` such as `/app/./page`, `/app/page;v=1`, `/app/a%2Fb` or
+  `/app/100%` was accepted before and now gets `400 invalid return_to`. A
+  `return_to_prefix` that breaks the same rules now fails `build()` with
+  `ConfigError::InvalidReturnToPrefix`. The query and fragment are not
+  affected.
+
 ## [0.6.0] - 2026-12-11
 
 > **Breaking.** Every `DbSessionStore` user is logged out once. Deploy with a

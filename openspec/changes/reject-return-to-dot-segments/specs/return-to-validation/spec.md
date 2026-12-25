@@ -33,6 +33,10 @@ or in the fragment — SHALL NOT cause rejection.
 - **WHEN** the received `return_to` value is `/app/%2e%2e/admin`, `/app/.%2E/admin`, `/app/%2E./admin` or `/app/%2e/page`
 - **THEN** each is rejected
 
+#### Scenario: Trailing dot-segment followed by spaces
+- **WHEN** the received `return_to` value is `/app/..` followed by a space, which browsers strip from a redirect target
+- **THEN** it is rejected
+
 #### Scenario: Dots that are not segments are accepted
 - **WHEN** login is requested with a `return_to` value of `/app/file.txt`, `/app/v1..2/x`, `/app/.well-known/x` or `/app/page?next=../x`
 - **THEN** each value is accepted and the login redirect is issued
@@ -40,8 +44,10 @@ or in the fragment — SHALL NOT cause rejection.
 ### Requirement: Redirect targets must not contain separators a proxy may reinterpret
 The crate SHALL reject a `return_to` value whose path component contains a
 percent-encoded slash (`%2f`), a percent-encoded backslash (`%5c`), a
-percent-encoded percent sign (`%25`), each in either letter case, or a
-semicolon. These SHALL remain acceptable in the query and fragment.
+percent-encoded percent sign (`%25`), a percent-encoded semicolon (`%3b`),
+each in either letter case, a literal semicolon, or a percent
+sign not followed by two hexadecimal digits. These SHALL remain
+acceptable in the query and fragment.
 
 #### Scenario: Encoded slash hides a parent segment
 - **WHEN** the received `return_to` value is `/app/..%2fadmin` or `/app/..%2Fadmin`
@@ -55,8 +61,12 @@ semicolon. These SHALL remain acceptable in the query and fragment.
 - **WHEN** the received `return_to` value is `/app/%252e%252e/admin`
 - **THEN** it is rejected
 
+#### Scenario: Malformed escape hides a double encoding
+- **WHEN** the received `return_to` value is `/app/%%32%65%%32%65/admin` or `/app/100%`
+- **THEN** each is rejected
+
 #### Scenario: Path parameter
-- **WHEN** the received `return_to` value is `/app/..;/admin` or `/app/page;v=1`
+- **WHEN** the received `return_to` value is `/app/..;/admin`, `/app/..%3b/admin` or `/app/page;v=1`
 - **THEN** each is rejected
 
 #### Scenario: Same characters in the query are accepted
