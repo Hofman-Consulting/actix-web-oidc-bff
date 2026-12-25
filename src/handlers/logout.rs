@@ -1,13 +1,16 @@
 use actix_session::Session;
 use actix_web::{web, HttpRequest, HttpResponse};
 use openidconnect::url::Url;
-use openidconnect::{core::CoreRevocableToken, AccessToken, RefreshToken, RevocationUrl};
+use openidconnect::{
+    core::CoreRevocableToken, reqwest, AccessToken, AsyncHttpClient, HttpClientError, RefreshToken,
+    RevocationUrl,
+};
 use serde_json::json;
 
 use crate::config::OidcBffConfig;
 use crate::csrf::ensure_same_origin_against;
 use crate::error::BffError;
-use crate::oidc::OidcRp;
+use crate::oidc::{describe_token_error, BffClient, OidcRp};
 use crate::session_state::{ACCESS_TOKEN, ID_TOKEN, REFRESH_TOKEN};
 
 /// Purge the local session, revoke tokens (RFC 7009) when possible, and —
@@ -174,11 +177,35 @@ async fn revoke_best_effort(
         }
     };
 
+    // Use the shared HTTP client — redirect-disabled, timeout-configured.
+    send_revocation(
+        &*oidc.client().await,
+        oidc.http_client(),
+        endpoint_str,
+        revocation_url,
+        token,
+    )
+    .await;
+}
+
+/// Send the revocation request and log (never return) a failure.
+///
+/// Split from [`revoke_best_effort`] so tests can substitute the transport:
+/// `oauth2` refuses to build a revocation request for a non-https endpoint, so
+/// a plain-http mock server cannot reach this code. Production code must pass
+/// [`OidcRp::http_client`].
+async fn send_revocation<C>(
+    client: &BffClient,
+    http_client: &C,
+    endpoint_str: &str,
+    revocation_url: RevocationUrl,
+    token: CoreRevocableToken,
+) where
+    C: for<'c> AsyncHttpClient<'c, Error = HttpClientError<reqwest::Error>>,
+{
     // `set_revocation_url` is a consuming typestate transition — clone one copy
     // of the cached client so the shared Arc is not consumed.
-    let client_with_revocation = (*oidc.client().await)
-        .clone()
-        .set_revocation_url(revocation_url);
+    let client_with_revocation = client.clone().set_revocation_url(revocation_url);
 
     let revoke_request = match client_with_revocation.revoke_token(token) {
         Ok(r) => r,
@@ -188,9 +215,11 @@ async fn revoke_best_effort(
         }
     };
 
-    // Use the shared HTTP client — redirect-disabled, timeout-configured.
-    if let Err(e) = revoke_request.request_async(oidc.http_client()).await {
-        log::warn!("Token revocation at {endpoint_str:?} failed: {e}");
+    if let Err(e) = revoke_request.request_async(http_client).await {
+        log::warn!(
+            "Token revocation at {endpoint_str:?} failed: {}",
+            describe_token_error(&e)
+        );
     }
 }
 
@@ -530,5 +559,79 @@ mod tests {
             resp.is_ok(),
             "logout must not error on unreachable revocation endpoint"
         );
+    }
+
+    // ── logout — revocation failure logging ───────────────────────────────────
+
+    /// Provider text in a revocation error must not be able to forge a log
+    /// line. The transport is a closure because `oauth2` only sends revocation
+    /// requests to https endpoints, which rules out the plain-http mock IdP.
+    #[actix_web::test]
+    async fn revocation_error_is_logged_without_raw_line_breaks() {
+        crate::test_support::init_log_capture();
+        let rp = OidcRp::for_tests(OidcRp::test_metadata(BffExtraProviderMetadata::default()));
+        // Unique to this test, so the captured line can be found.
+        let endpoint = "https://idp.example.com/revoke-crlf-4e1b";
+        let transport = |_request: openidconnect::HttpRequest| async {
+            let body = json!({
+                "error": "invalid_request\r\nERROR forged-code",
+                "error_description": "first\r\nERROR forged-description",
+            });
+            openidconnect::http::Response::builder()
+                .status(400)
+                .body(body.to_string().into_bytes())
+                .map_err(HttpClientError::<reqwest::Error>::Http)
+        };
+
+        send_revocation(
+            &*rp.client().await,
+            &transport,
+            endpoint,
+            RevocationUrl::new(endpoint.to_owned()).unwrap(),
+            pick_revocable(Some("revoke-secret-4e1b"), None).unwrap(),
+        )
+        .await;
+
+        let lines = crate::test_support::captured_logs(endpoint);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("invalid_request"), "{lines:?}");
+        assert!(!lines[0].contains(['\r', '\n']), "{lines:?}");
+        assert!(crate::test_support::captured_logs("revoke-secret-4e1b").is_empty());
+    }
+
+    /// A failed revocation is logged and does not stop logout. Offline: the
+    /// https endpoint is a loopback port that refuses the connection.
+    #[actix_web::test]
+    async fn logout_completes_and_logs_when_revocation_fails() {
+        crate::test_support::init_log_capture();
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("bind must succeed");
+        let endpoint = format!("https://{addr}/revoke");
+        let rp = OidcRp::for_tests(OidcRp::test_metadata(BffExtraProviderMetadata {
+            end_session_endpoint: None,
+            revocation_endpoint: Some(endpoint.clone()),
+        }));
+        let req = req_with(&[("Sec-Fetch-Site", "same-origin")]);
+        let session = req.get_session();
+        session.insert("sub", "user-123").unwrap();
+        session.insert(REFRESH_TOKEN, "revoke-secret-9c2d").unwrap();
+
+        let resp = logout(
+            req,
+            session.clone(),
+            web::Data::new(rp),
+            web::Data::new(test_cfg()),
+        )
+        .await
+        .expect("logout must not error");
+
+        assert_eq!(resp.status(), actix_web::http::StatusCode::NO_CONTENT);
+        assert_eq!(session.get::<String>("sub").unwrap(), None);
+        let lines =
+            crate::test_support::captured_logs(&format!("Token revocation at {endpoint:?} failed"));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("request failed (connect)"), "{lines:?}");
+        assert!(crate::test_support::captured_logs("revoke-secret-9c2d").is_empty());
     }
 }

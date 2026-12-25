@@ -7,8 +7,9 @@ use openidconnect::{
         CoreSubjectIdentifierType, CoreTokenType,
     },
     AdditionalProviderMetadata, Client, ClientId, ClientSecret, EmptyExtraTokenFields,
-    EndpointMaybeSet, EndpointNotSet, EndpointSet, IdTokenFields, IssuerUrl, ProviderMetadata,
-    RedirectUrl, StandardErrorResponse, StandardTokenResponse,
+    EndpointMaybeSet, EndpointNotSet, EndpointSet, ErrorResponseType, HttpClientError,
+    IdTokenFields, IssuerUrl, ProviderMetadata, RedirectUrl, RequestTokenError,
+    StandardErrorResponse, StandardTokenResponse,
 };
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,69 @@ pub enum DiscoveryError {
     /// ID-token validation.
     #[error("Provider advertises no supported asymmetric signing algorithm: {0}")]
     NoAsymmetricAlg(String),
+}
+
+// ── Log-safe token-endpoint errors ────────────────────────────────────────────
+
+/// Describe a token- or revocation-endpoint error for the log.
+///
+/// Always use this instead of formatting the error. `Parse` carries the raw
+/// response body, so `{:?}` writes live tokens to the log, and both `{}` and
+/// `{:?}` print provider text unescaped, so CR/LF in it can forge log lines.
+///
+/// The match on [`RequestTokenError`] deliberately has no wildcard arm: a
+/// variant added upstream must be a compile error here, not a silent leak.
+pub(crate) fn describe_token_error<T>(
+    error: &RequestTokenError<
+        HttpClientError<openidconnect::reqwest::Error>,
+        StandardErrorResponse<T>,
+    >,
+) -> String
+where
+    T: ErrorResponseType + std::fmt::Display + 'static,
+{
+    match error {
+        // Escape the code as a string: `{:?}` on the code type itself is its
+        // unescaped `Display`.
+        RequestTokenError::ServerResponse(response) => format!(
+            "provider returned OAuth error {:?}",
+            response.error().to_string()
+        ),
+        RequestTokenError::Request(e) => describe_http_error(e),
+        // Not serde's message: it quotes the offending value. The path is made
+        // of JSON keys the provider chose, hence the escaping. "." is the root,
+        // which is also what a bad `id_token` reports: it is a flattened field.
+        RequestTokenError::Parse(e, _body) => format!(
+            "response could not be parsed at {:?} ({:?} error)",
+            e.path().to_string(),
+            e.inner().classify()
+        ),
+        // In oauth2 5.0 this is a fixed string, a request-preparation error or
+        // the response's `Content-Type` value — never body bytes.
+        RequestTokenError::Other(message) => format!("{message:?}"),
+    }
+}
+
+/// The transport-failure half of [`describe_token_error`].
+fn describe_http_error(error: &HttpClientError<openidconnect::reqwest::Error>) -> String {
+    match error {
+        HttpClientError::Reqwest(e) => {
+            let kind = if e.is_timeout() {
+                "timeout"
+            } else if e.is_connect() {
+                "connect"
+            } else {
+                "other"
+            };
+            // reqwest's message is a fixed phrase plus the endpoint URL.
+            format!("request failed ({kind}): {e}")
+        }
+        HttpClientError::Http(_) => "request failed (invalid HTTP message)".to_owned(),
+        HttpClientError::Io(e) => format!("request failed (I/O: {:?})", e.kind()),
+        // `Other(String)` and, as the enum is non-exhaustive, future variants:
+        // unknown content, so none of it is logged.
+        _ => "request failed (unspecified HTTP client error)".to_owned(),
+    }
 }
 
 // ── Additional-claims type ────────────────────────────────────────────────────
@@ -561,6 +625,30 @@ mod tests {
         let e = DiscoveryError::NoAsymmetricAlg("[HS256]".to_owned());
         assert!(e.to_string().contains("asymmetric"));
         assert!(e.to_string().contains("[HS256]"));
+    }
+
+    // ── describe_token_error ──────────────────────────────────────────────────
+
+    type TokenError = RequestTokenError<
+        HttpClientError<openidconnect::reqwest::Error>,
+        StandardErrorResponse<CoreErrorResponseType>,
+    >;
+
+    /// `Other` can carry the provider's `Content-Type` header value.
+    #[test]
+    fn describe_token_error_escapes_other_messages() {
+        let e = TokenError::Other("unexpected\r\nERROR forged".to_owned());
+        assert_eq!(describe_token_error(&e), r#""unexpected\r\nERROR forged""#);
+    }
+
+    /// Free-form HTTP client errors have unknown content: kind only.
+    #[test]
+    fn describe_token_error_drops_free_form_http_errors() {
+        let e = TokenError::Request(HttpClientError::Other("secret".to_owned()));
+        assert_eq!(
+            describe_token_error(&e),
+            "request failed (unspecified HTTP client error)"
+        );
     }
 
     // ── allowed_algs ─────────────────────────────────────────────────────────

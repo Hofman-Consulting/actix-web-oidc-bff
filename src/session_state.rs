@@ -107,7 +107,7 @@ pub(crate) const PRE_AUTH_MAX_SLOTS: usize = 5;
 /// concurrent login attempts from the same browser (e.g. multiple tabs).
 /// FIFO eviction is an availability trade-off; the `state` is validated
 /// cryptographically so eviction is not a security boundary.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PreAuthEntry {
     /// CSRF token / authorization `state` parameter.
     pub state: String,
@@ -145,6 +145,21 @@ pub(crate) struct PreAuthEntry {
     /// load-bearing the moment the field stops being an `Option`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_age_secs: Option<i64>,
+}
+
+/// Prints only when the login started and whether it carries a freshness
+/// requirement.
+///
+/// Hand-written rather than derived on purpose: a derived `Debug` would put
+/// the PKCE verifier, nonce and `state` of a login still in flight into the
+/// first log line or panic message that formats an entry.
+impl std::fmt::Debug for PreAuthEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreAuthEntry")
+            .field("started_at", &self.started_at)
+            .field("requires_fresh_auth", &self.max_age_secs.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 // ── Constant-time comparison ──────────────────────────────────────────────────
@@ -253,6 +268,22 @@ mod tests {
             return_to: "/".to_string(),
             started_at,
         }
+    }
+
+    /// A pending login's secrets must not survive a stray `{:?}`.
+    #[test]
+    fn pre_auth_entry_debug_redacts_secrets() {
+        let entry = PreAuthEntry {
+            state: "secret-state".to_string(),
+            pkce_verifier: "secret-verifier".to_string(),
+            nonce: "secret-nonce".to_string(),
+            return_to: "/app?token=secret-query".to_string(),
+            started_at: 1_234_567,
+            max_age_secs: Some(300),
+        };
+        let debug = format!("{entry:?}");
+        assert!(!debug.contains("secret"), "{debug}");
+        assert!(debug.contains("1234567"), "{debug}");
     }
 
     /// A pre-auth slot written by a version without `max_age_secs` must still

@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::thread::ThreadId;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -206,7 +207,7 @@ impl SessionRepository for FailingDeleteRepo {
 // ---------------------------------------------------------------------------
 
 struct CaptureLogger {
-    lines: Mutex<Vec<String>>,
+    lines: Mutex<Vec<(ThreadId, String)>>,
 }
 
 impl log::Log for CaptureLogger {
@@ -216,7 +217,10 @@ impl log::Log for CaptureLogger {
 
     fn log(&self, record: &log::Record<'_>) {
         if let Ok(mut lines) = self.lines.lock() {
-            lines.push(format!("{} {}", record.level(), record.args()));
+            lines.push((
+                std::thread::current().id(),
+                format!("{} {}", record.level(), record.args()),
+            ));
         }
     }
 
@@ -246,14 +250,26 @@ pub(crate) fn init_log_capture() {
 /// Every captured log line (formatted as `"LEVEL message"`) that contains
 /// `needle`. Pick a needle unique to the calling test.
 pub(crate) fn captured_logs(needle: &str) -> Vec<String> {
+    captured(|_, line| line.contains(needle))
+}
+
+/// Like [`captured_logs`], limited to lines logged on the calling test's own
+/// thread. For fixed-text lines that parallel tests also emit; mock servers
+/// log on other threads, so never use this to prove something was *not* logged.
+pub(crate) fn captured_logs_on_this_thread(needle: &str) -> Vec<String> {
+    let current = std::thread::current().id();
+    captured(|thread, line| thread == current && line.contains(needle))
+}
+
+fn captured(keep: impl Fn(ThreadId, &str) -> bool) -> Vec<String> {
     capture_logger()
         .lines
         .lock()
         .map(|lines| {
             lines
                 .iter()
-                .filter(|l| l.contains(needle))
-                .cloned()
+                .filter(|(thread, line)| keep(*thread, line))
+                .map(|(_, line)| line.clone())
                 .collect()
         })
         .unwrap_or_default()
@@ -266,10 +282,16 @@ pub(crate) fn captured_logs(needle: &str) -> Vec<String> {
 /// A local mock IdP for full-callback tests.
 ///
 /// A throwaway actix-web server on a random local port plays the token
-/// endpoint, and ID tokens are signed with a test-only RSA key whose public
-/// half is embedded directly into the provider metadata — no JWKS fetch.
+/// endpoint, and ID tokens are signed with a test-only RSA key. Two flavours:
+///
+/// - [`metadata_for_mock_idp`](mock_idp::metadata_for_mock_idp): issuer
+///   `https://idp.example.com`, key set embedded — no discovery, no JWKS fetch.
+/// - [`start_mock_idp`](mock_idp::start_mock_idp) +
+///   [`metadata_for_local_idp`](mock_idp::metadata_for_local_idp): the server
+///   is its own issuer and serves discovery and JWKS, so a forced metadata
+///   refresh succeeds.
 pub(crate) mod mock_idp {
-    use actix_web::{web, HttpResponse};
+    use actix_web::{http::StatusCode, web, HttpResponse};
     use openidconnect::core::{
         CoreGenderClaim, CoreJsonWebKeySet, CoreJweContentEncryptionAlgorithm,
         CoreJwsSigningAlgorithm, CoreRsaPrivateSigningKey,
@@ -320,6 +342,32 @@ bE8H4uDeKnYSVMjktEb+/QCQ0Q0hS5Qkv916Ur9vaLCzFZllE/e49w==
         .expect("test RSA key must parse")
     }
 
+    /// The key set holding the test signing key's public half.
+    pub(crate) fn test_jwks() -> CoreJsonWebKeySet {
+        CoreJsonWebKeySet::new(vec![test_signing_key().as_verification_key()])
+    }
+
+    /// The discovery document [`start_mock_idp`] serves for `issuer`.
+    fn local_discovery_document(issuer: &str) -> serde_json::Value {
+        json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/authorize"),
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        })
+    }
+
+    /// Provider metadata for a server started with [`start_mock_idp`], with an
+    /// **empty** cached key set: the first ID-token validation always fails,
+    /// and only a successful metadata refresh brings in the signing key.
+    pub(crate) fn metadata_for_local_idp(issuer: &str) -> BffProviderMetadata {
+        serde_json::from_value(local_discovery_document(issuer))
+            .expect("local IdP metadata must be valid")
+    }
+
     /// Provider metadata pointing at a local mock token endpoint, with the
     /// test signing key's public half embedded directly.
     pub(crate) fn metadata_for_mock_idp(token_endpoint: &str) -> BffProviderMetadata {
@@ -334,9 +382,7 @@ bE8H4uDeKnYSVMjktEb+/QCQ0Q0hS5Qkv916Ur9vaLCzFZllE/e49w==
         });
         let metadata: BffProviderMetadata =
             serde_json::from_value(raw).expect("mock IdP metadata must be valid");
-        metadata.set_jwks(CoreJsonWebKeySet::new(vec![
-            test_signing_key().as_verification_key()
-        ]))
+        metadata.set_jwks(test_jwks())
     }
 
     /// Sign a minimal, valid ID token matching `OidcRp::for_tests`' client
@@ -346,9 +392,19 @@ bE8H4uDeKnYSVMjktEb+/QCQ0Q0hS5Qkv916Ur9vaLCzFZllE/e49w==
         nonce: &str,
         auth_time: Option<chrono::DateTime<chrono::Utc>>,
     ) -> String {
+        sign_id_token_for_issuer("https://idp.example.com", nonce, auth_time)
+    }
+
+    /// [`sign_id_token_with_auth_time`] with an explicit `iss`, for tokens
+    /// issued by a [`start_mock_idp`] server.
+    pub(crate) fn sign_id_token_for_issuer(
+        issuer: &str,
+        nonce: &str,
+        auth_time: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> String {
         let now = chrono::Utc::now();
         let mut claims = IdTokenClaims::<BffAdditionalClaims, CoreGenderClaim>::new(
-            IssuerUrl::new("https://idp.example.com".to_string()).unwrap(),
+            IssuerUrl::new(issuer.to_string()).unwrap(),
             vec![Audience::new("test-client".to_string())],
             now + chrono::Duration::hours(1),
             now,
@@ -384,28 +440,67 @@ bE8H4uDeKnYSVMjktEb+/QCQ0Q0hS5Qkv916Ur9vaLCzFZllE/e49w==
     /// Start a throwaway HTTP server on a random local port that always
     /// answers `POST /token` with a fixed token response. Returns its base URL.
     pub(crate) async fn start_mock_token_endpoint(id_token_jwt: String) -> String {
+        start_mock_idp(|_| {
+            let body = json!({
+                "access_token": "test-access-token",
+                "token_type": "bearer",
+                "id_token": id_token_jwt,
+            });
+            (200, body.to_string())
+        })
+        .await
+    }
+
+    /// Start a throwaway IdP on a random local port and return its base URL,
+    /// which is also its issuer.
+    ///
+    /// It serves a discovery document and the test key set, and answers every
+    /// `POST /token` with the `(status, raw JSON body)` that `token_response`
+    /// returns. The closure receives the issuer, so it can sign a matching ID
+    /// token; the body is raw so a test can return one that does not parse.
+    pub(crate) async fn start_mock_idp(
+        token_response: impl FnOnce(&str) -> (u16, String),
+    ) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind must succeed");
         let addr = listener.local_addr().expect("local_addr must succeed");
-        let body = json!({
-            "access_token": "test-access-token",
-            "token_type": "bearer",
-            "id_token": id_token_jwt,
-        });
+        let issuer = format!("http://{addr}");
+        let (status, body) = token_response(&issuer);
+        let status = StatusCode::from_u16(status).expect("status must be valid");
+        let discovery = local_discovery_document(&issuer);
+
         let server = actix_web::HttpServer::new(move || {
             let body = body.clone();
-            actix_web::App::new().route(
-                "/token",
-                web::post().to(move || {
-                    let body = body.clone();
-                    async move { HttpResponse::Ok().json(body) }
-                }),
-            )
+            let discovery = discovery.clone();
+            actix_web::App::new()
+                .route(
+                    "/.well-known/openid-configuration",
+                    web::get().to(move || {
+                        let discovery = discovery.clone();
+                        async move { HttpResponse::Ok().json(discovery) }
+                    }),
+                )
+                .route(
+                    "/jwks",
+                    web::get().to(|| async { HttpResponse::Ok().json(test_jwks()) }),
+                )
+                .route(
+                    "/token",
+                    web::post().to(move || {
+                        let body = body.clone();
+                        async move {
+                            HttpResponse::build(status)
+                                .content_type("application/json")
+                                .body(body)
+                        }
+                    }),
+                )
         })
+        .workers(1)
         .listen(listener)
         .expect("listen must succeed")
         .run();
         actix_web::rt::spawn(server);
-        format!("http://{addr}")
+        issuer
     }
 }
 

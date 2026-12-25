@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Token-endpoint responses no longer reach the log.** When the provider's
+  token response could not be parsed, the callback logged the raw response body
+  as a byte array, including any access and refresh token in it. The line now
+  names the kind of failure and, for a parse failure, only the JSON path and
+  error category; for a transport failure, only whether it was a timeout or a
+  connection failure and the endpoint URL, not the underlying cause. If a "token exchange failed" line containing `Parse(` is in
+  your logs, treat the tokens in it as exposed.
+- Provider-supplied text in the token-exchange and logout-revocation failure
+  lines is escaped, so it can no longer introduce line breaks. These lines now
+  carry the OAuth error code but not the provider's `error_description`.
+- The pending-login record's `Debug` output no longer contains its PKCE
+  verifier, nonce or `state`. Nothing logged it; this prevents a future leak.
+
 ## [0.6.0] - 2026-12-11
 
 > **Breaking.** Every `DbSessionStore` user is logged out once. Deploy with a

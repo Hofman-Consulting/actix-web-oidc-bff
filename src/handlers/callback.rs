@@ -11,7 +11,7 @@ use serde::Deserialize;
 use crate::config::OidcBffConfig;
 use crate::error::BffError;
 use crate::handlers::login::AUTH_TIME_SKEW_SECS;
-use crate::oidc::{BffClient, OidcRp};
+use crate::oidc::{describe_token_error, BffClient, OidcRp};
 use crate::session_state::{
     insert_or_internal, prune_expired, take_matching, ACCESS_TOKEN, CLAIM_KEYS, EMAIL, ID_TOKEN,
     ISS, LOGIN_AT, NAME, POST_AUTH_SCRUB_KEYS, PRE_AUTH, REFRESH_TOKEN, SUB,
@@ -408,11 +408,9 @@ pub async fn callback(
         .request_async(oidc.http_client())
         .await
         .map_err(|e| {
-            // `{:?}`, not `{}`: this error's Display can embed the token
-            // endpoint's own `error_description` verbatim, so CR/LF in a
-            // hostile or misbehaving IdP's response body would otherwise
-            // forge log lines. Same reasoning as the step-(2) warning above.
-            log::error!("OIDC token exchange failed: {e:?}");
+            // Never `{e:?}` or `{e}`: `Parse` carries the raw response body,
+            // live tokens included, and provider text is not escaped.
+            log::error!("OIDC token exchange failed: {}", describe_token_error(&e));
             BffError::BadRequest("Token exchange failed".to_string())
         })?;
 
@@ -429,8 +427,9 @@ pub async fn callback(
     let claims = match id_token.claims(&verifier, &nonce) {
         Ok(c) => c,
         Err(e) => {
-            // `{:?}` — see the token-exchange error above; claim values from
-            // the (not yet trusted) token can reach this message.
+            // `{:?}`, not `{}`: claim values from the (not yet trusted) token
+            // can reach this message. It never contains the token itself —
+            // `id_token_validation_failures_do_not_log_tokens` pins that.
             log::warn!("ID token validation failed: {e:?}");
             if oidc.force_refresh_for_retry().await {
                 let fresh_client = oidc.client().await;
@@ -1900,5 +1899,246 @@ mod tests {
             "expected BadRequest, got: {err:?}"
         );
         assert!(session.get::<String>(SUB).unwrap().is_none());
+    }
+
+    // ── log redaction (auth-log-redaction spec) ──────────────────────────────
+
+    use crate::test_support::mock_idp::{
+        metadata_for_local_idp, sign_id_token_for_issuer, start_mock_idp, test_jwks,
+    };
+    use crate::test_support::{captured_logs, captured_logs_on_this_thread, init_log_capture};
+
+    /// A long random value no other test (or library) can have logged.
+    fn sentinel() -> String {
+        openidconnect::CsrfToken::new_random_len(32).into_secret()
+    }
+
+    /// Assert `secret` reached no log line: not as text, as the decimal byte
+    /// list a `Vec<u8>`'s `Debug` prints, as hex, or as base64.
+    fn assert_never_logged(what: &str, secret: &str) {
+        use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+        use base64::Engine as _;
+
+        let bytes = secret.as_bytes();
+        let decimal = format!("{bytes:?}");
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let mut forms = vec![
+            secret.to_owned(),
+            decimal.trim_matches(['[', ']']).to_owned(),
+            hex.to_uppercase(),
+            hex,
+        ];
+        // Inside a larger encoded body the secret can start at any of three
+        // alignments, and its last characters mix with what follows it.
+        for skip in 0..3 {
+            for engine in [STANDARD_NO_PAD, URL_SAFE_NO_PAD] {
+                let encoded = engine.encode(&bytes[skip..]);
+                forms.push(encoded[..encoded.len() - 2].to_owned());
+            }
+        }
+        for form in forms {
+            assert!(captured_logs(&form).is_empty(), "{what} logged as {form}");
+        }
+    }
+
+    /// Run a callback for a freshly seeded slot against `metadata`'s provider.
+    async fn run_callback(
+        metadata: crate::oidc::BffProviderMetadata,
+        nonce: &str,
+    ) -> Result<HttpResponse, BffError> {
+        init_log_capture();
+        let req = TestRequest::default().to_http_request();
+        let session = req.get_session();
+        let mut entry = seed_entry("state-1", chrono::Utc::now().timestamp());
+        entry.nonce = nonce.to_string();
+        session.insert(PRE_AUTH, vec![entry]).unwrap();
+        callback(
+            req.clone(),
+            session,
+            query(Some("test-code"), Some("state-1"), None),
+            web::Data::new(OidcRp::for_tests(metadata)),
+            web::Data::new(test_cfg()),
+        )
+        .await
+    }
+
+    fn assert_bad_request(result: Result<HttpResponse, BffError>, expected: &str) {
+        match result {
+            Err(BffError::BadRequest(detail)) => assert_eq!(detail, expected),
+            other => panic!("expected BadRequest({expected:?}), got {other:?}"),
+        }
+    }
+
+    /// A 2xx token response that does not deserialize still carries live
+    /// tokens; none of them may reach the log in any form.
+    #[actix_web::test]
+    async fn unparseable_token_response_does_not_log_tokens() {
+        let (access, refresh, id) = (sentinel(), sentinel(), sentinel());
+        let body = serde_json::json!({
+            "access_token": access,
+            "refresh_token": refresh,
+            "token_type": "bearer",
+            "id_token": format!("not-a-jwt-{id}"),
+        });
+        let issuer = start_mock_idp(|_| (200, body.to_string())).await;
+
+        let result = run_callback(metadata_for_local_idp(&issuer), "nonce").await;
+
+        assert_bad_request(result, "Token exchange failed");
+        // "." is the root: `id_token` is a flattened field, so serde has no
+        // narrower path for it.
+        assert_eq!(
+            captured_logs_on_this_thread(
+                r#"OIDC token exchange failed: response could not be parsed at "." (Data error)"#
+            )
+            .len(),
+            1
+        );
+        assert_never_logged("access token", &access);
+        assert_never_logged("refresh token", &refresh);
+        assert_never_logged("id token", &id);
+    }
+
+    /// The JSON path survives redaction (it is what makes the line useful);
+    /// the offending value, which serde's message quotes, does not.
+    #[actix_web::test]
+    async fn unparseable_token_response_logs_the_json_path_only() {
+        let (access, offending) = (sentinel(), sentinel());
+        let body = serde_json::json!({
+            "access_token": access,
+            "token_type": "bearer",
+            "expires_in": offending,
+        });
+        let issuer = start_mock_idp(|_| (200, body.to_string())).await;
+
+        let result = run_callback(metadata_for_local_idp(&issuer), "nonce").await;
+
+        assert_bad_request(result, "Token exchange failed");
+        assert_eq!(
+            captured_logs_on_this_thread(
+                r#"OIDC token exchange failed: response could not be parsed at "expires_in" (Data error)"#
+            )
+            .len(),
+            1
+        );
+        assert_never_logged("access token", &access);
+        assert_never_logged("offending value", &offending);
+    }
+
+    /// An unparseable *error* response takes the same `Parse` variant.
+    #[actix_web::test]
+    async fn unparseable_error_response_does_not_log_the_body() {
+        let secret = sentinel();
+        let issuer = start_mock_idp(|_| (400, format!("<html>{secret}</html>"))).await;
+
+        let result = run_callback(metadata_for_local_idp(&issuer), "nonce").await;
+
+        assert_bad_request(result, "Token exchange failed");
+        assert_eq!(captured_logs_on_this_thread("could not be parsed").len(), 1);
+        assert_never_logged("error body", &secret);
+    }
+
+    /// The provider's error code is logged, escaped: oauth2's `Debug` for the
+    /// code type is its unescaped `Display`, so `{:?}` alone is not enough.
+    #[actix_web::test]
+    async fn oauth_error_code_is_logged_escaped() {
+        let code = sentinel();
+        let body = serde_json::json!({
+            "error": format!("{code}\r\nERROR forged"),
+            "error_description": "first\r\nERROR forged",
+        });
+        let issuer = start_mock_idp(|_| (400, body.to_string())).await;
+
+        let result = run_callback(metadata_for_local_idp(&issuer), "nonce").await;
+
+        assert_bad_request(result, "Token exchange failed");
+        let lines = captured_logs(&code);
+        assert!(!lines.is_empty(), "the error code must be logged");
+        for line in lines {
+            assert!(!line.contains(['\r', '\n']), "raw line break in {line:?}");
+        }
+    }
+
+    /// A transport failure names its kind and target, and none of the
+    /// credentials the request carried.
+    #[actix_web::test]
+    async fn unreachable_token_endpoint_logs_the_failure_kind() {
+        // Bind and drop, so the port is known to refuse connections.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("bind must succeed");
+
+        let result = run_callback(metadata_for_local_idp(&format!("http://{addr}")), "nonce").await;
+
+        assert_bad_request(result, "Token exchange failed");
+        let lines = captured_logs(&format!("{addr}/token"));
+        assert!(!lines.is_empty(), "the failure must be logged");
+        for line in lines {
+            assert!(line.contains("request failed (connect)"), "{line}");
+            for secret in ["test-secret", "test-code", "verifier_state-1"] {
+                assert!(!line.contains(secret), "{secret} leaked: {line}");
+            }
+        }
+    }
+
+    /// Replace the signature with a well-formed but wrong one.
+    fn corrupt_signature(jwt: &str) -> String {
+        let (signed, signature) = jwt.rsplit_once('.').expect("a JWT has three parts");
+        format!("{signed}.{}", "A".repeat(signature.len()))
+    }
+
+    /// A bad signature fails validation on the first attempt and, because the
+    /// key refresh succeeds, again on the retry. Neither line may carry a token.
+    #[actix_web::test]
+    async fn id_token_validation_failures_do_not_log_tokens() {
+        let (access, refresh, nonce) = (sentinel(), sentinel(), sentinel());
+        let mut jwt = String::new();
+        let issuer = start_mock_idp(|issuer| {
+            jwt = corrupt_signature(&sign_id_token_for_issuer(issuer, &nonce, None));
+            let body = serde_json::json!({
+                "access_token": access,
+                "refresh_token": refresh,
+                "token_type": "bearer",
+                "id_token": jwt,
+            });
+            (200, body.to_string())
+        })
+        .await;
+        // Key already cached, so the first attempt gets as far as the signature.
+        let metadata = metadata_for_local_idp(&issuer).set_jwks(test_jwks());
+
+        let result = run_callback(metadata, &nonce).await;
+
+        assert_bad_request(result, "ID token validation failed");
+        for line in [
+            "ID token validation failed: SignatureVerification(CryptoError(",
+            "ID token validation failed after JWKS refresh: SignatureVerification(CryptoError(",
+        ] {
+            assert_eq!(captured_logs_on_this_thread(line).len(), 1, "{line:?}");
+        }
+        assert_never_logged("access token", &access);
+        assert_never_logged("refresh token", &refresh);
+        for part in jwt.split('.') {
+            assert_never_logged("id token part", part);
+        }
+    }
+
+    /// The counterpart that proves the mock's discovery and key set work: a
+    /// token signed with a key missing from the cache validates after refresh.
+    #[actix_web::test]
+    async fn callback_succeeds_after_refreshing_a_rotated_key() {
+        let issuer = start_mock_idp(|issuer| {
+            let body = serde_json::json!({
+                "access_token": "test-access-token",
+                "token_type": "bearer",
+                "id_token": sign_id_token_for_issuer(issuer, "nonce", None),
+            });
+            (200, body.to_string())
+        })
+        .await;
+
+        run_callback(metadata_for_local_idp(&issuer), "nonce")
+            .await
+            .expect("callback must succeed once the key set is refreshed");
     }
 }
