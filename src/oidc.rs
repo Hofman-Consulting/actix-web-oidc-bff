@@ -39,6 +39,7 @@ const FORCED_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Errors that can occur during OIDC provider discovery or metadata refresh.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum DiscoveryError {
     /// The configured issuer URL could not be parsed.
     #[error("Invalid issuer URL: {0}")]
@@ -61,6 +62,23 @@ pub enum DiscoveryError {
     /// ID-token validation.
     #[error("Provider advertises no supported asymmetric signing algorithm: {0}")]
     NoAsymmetricAlg(String),
+
+    /// The provider's metadata names an endpoint whose URL scheme this
+    /// deployment does not accept. The message starts with the discovery
+    /// document's field name.
+    ///
+    /// - `authorization_endpoint`: not http(s), or not https while the
+    ///   redirect URL is https. There is no opt-out.
+    /// - `token_endpoint`: not https while the redirect URL is https, unless
+    ///   [`allow_insecure_idp_backchannel`] is set.
+    ///
+    /// An unacceptable `jwks_uri` is **not** reported here: the key set is
+    /// fetched as part of discovery, so the HTTP client refuses it first and
+    /// it surfaces as [`Self::Discovery`], naming the refused URL.
+    ///
+    /// [`allow_insecure_idp_backchannel`]: crate::OidcBffConfigBuilder::allow_insecure_idp_backchannel
+    #[error("Unacceptable provider endpoint: {0}")]
+    InsecureEndpoint(String),
 }
 
 // ── Additional-claims type ────────────────────────────────────────────────────
@@ -196,6 +214,107 @@ fn build_client(
     )
 }
 
+// ── Endpoint transport rules ─────────────────────────────────────────────────
+
+/// Which provider endpoints must be https, fixed at startup from the config.
+#[derive(Clone, Copy, Debug)]
+struct EndpointPolicy {
+    /// Applies to endpoints the browser is sent to (`cookie_secure`).
+    browser_https: bool,
+    /// Applies to endpoints the server calls
+    /// ([`OidcBffConfig::idp_backchannel_requires_https`]).
+    backchannel_https: bool,
+}
+
+impl EndpointPolicy {
+    fn from_config(cfg: &OidcBffConfig) -> Self {
+        Self {
+            browser_https: cfg.cookie_secure(),
+            backchannel_https: cfg.idp_backchannel_requires_https(),
+        }
+    }
+
+    /// Check the endpoints login cannot do without. Runs before metadata is
+    /// installed, at startup and on every refresh.
+    ///
+    /// `end_session_endpoint` and `revocation_endpoint` are optional and
+    /// checked where logout uses them, so a bad one degrades logout instead of
+    /// blocking login.
+    fn validate(self, metadata: &BffProviderMetadata) -> Result<(), DiscoveryError> {
+        let scheme = metadata.authorization_endpoint().url().scheme();
+        if self.browser_https && scheme != "https" {
+            return Err(DiscoveryError::InsecureEndpoint(format!(
+                "authorization_endpoint must be https when redirect_url is https, got {scheme:?}"
+            )));
+        }
+        if scheme != "http" && scheme != "https" {
+            return Err(DiscoveryError::InsecureEndpoint(format!(
+                "authorization_endpoint must be http or https, got {scheme:?}"
+            )));
+        }
+
+        if let Some(token_endpoint) = metadata.token_endpoint() {
+            let scheme = token_endpoint.url().scheme();
+            if self.backchannel_https && scheme != "https" {
+                return Err(DiscoveryError::InsecureEndpoint(format!(
+                    "token_endpoint must be https when redirect_url is https, got {scheme:?} \
+                     (allow_insecure_idp_backchannel() permits http on a trusted hop)"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Build the shared HTTP client for every server-to-provider call.
+///
+/// `https_only` is the only layer that can refuse an http `jwks_uri`:
+/// `discover_async` fetches the key set before the crate sees the metadata.
+fn build_http_client(
+    https_only: bool,
+) -> Result<openidconnect::reqwest::Client, openidconnect::reqwest::Error> {
+    // Redirects MUST stay disabled: following them from the token/JWKS
+    // endpoints would enable SSRF-style attacks via a malicious provider.
+    openidconnect::reqwest::ClientBuilder::new()
+        .redirect(openidconnect::reqwest::redirect::Policy::none())
+        .https_only(https_only)
+        .timeout(HTTP_TIMEOUT)
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .build()
+}
+
+/// Fetch the discovery document and key set.
+async fn fetch_metadata<C>(
+    issuer: IssuerUrl,
+    http_client: &C,
+) -> Result<BffProviderMetadata, DiscoveryError>
+where
+    C: for<'c> openidconnect::AsyncHttpClient<'c>,
+{
+    BffProviderMetadata::discover_async(issuer, http_client)
+        .await
+        .map_err(|e| DiscoveryError::Discovery(describe_discovery_failure(&e)))
+}
+
+/// Text for a failed discovery. A failed request's own `Display` is just
+/// "Request failed", so append its causes: they name the URL and the reason,
+/// which is all an operator has to go on when an http `jwks_uri` is refused.
+fn describe_discovery_failure<RE>(error: &openidconnect::DiscoveryError<RE>) -> String
+where
+    RE: std::error::Error + 'static,
+{
+    let mut text = error.to_string();
+    if let openidconnect::DiscoveryError::Request(cause) = error {
+        let mut cause: Option<&dyn std::error::Error> = Some(cause);
+        while let Some(e) = cause {
+            text.push_str(&format!(": {e}"));
+            cause = e.source();
+        }
+    }
+    text
+}
+
 // ── OidcRp ───────────────────────────────────────────────────────────────────
 
 /// Wraps the OIDC client together with a lock-protected copy of the provider
@@ -211,6 +330,7 @@ pub struct OidcRp {
     /// refresh attempt was made (distinct from the ordinary TTL clock).
     last_forced_refresh: RwLock<Option<Instant>>,
     http_client: openidconnect::reqwest::Client,
+    endpoint_policy: EndpointPolicy,
 }
 
 impl OidcRp {
@@ -220,24 +340,28 @@ impl OidcRp {
     /// algorithm (see [`OidcRp::allowed_algs`]). Returns a [`DiscoveryError`]
     /// if discovery fails so the caller can log + exit.
     ///
+    /// When the redirect URL is https, the provider's authorization, token and
+    /// key-set endpoints must be https too, or discovery fails: with
+    /// [`DiscoveryError::InsecureEndpoint`] for the first two, and with
+    /// [`DiscoveryError::Discovery`] for the key set. For the token and
+    /// key-set endpoints this can be relaxed with
+    /// [`allow_insecure_idp_backchannel`]. The same rules apply to every later
+    /// metadata refresh, where a refusal keeps the previous metadata in use.
+    ///
+    /// [`allow_insecure_idp_backchannel`]: crate::OidcBffConfigBuilder::allow_insecure_idp_backchannel
+    ///
     /// Note: PKCE S256 is enforced unconditionally at login time via
     /// `PkceCodeChallenge::new_random_sha256()`.
     pub async fn discover(cfg: &OidcBffConfig) -> Result<Self, DiscoveryError> {
         let issuer = IssuerUrl::new(cfg.issuer_url().to_owned())
             .map_err(|e| DiscoveryError::InvalidIssuerUrl(e.to_string()))?;
 
-        // Redirects MUST stay disabled: following them from the token/JWKS
-        // endpoints would enable SSRF-style attacks via a malicious provider.
-        let http_client = openidconnect::reqwest::ClientBuilder::new()
-            .redirect(openidconnect::reqwest::redirect::Policy::none())
-            .timeout(HTTP_TIMEOUT)
-            .connect_timeout(HTTP_CONNECT_TIMEOUT)
-            .build()
+        let endpoint_policy = EndpointPolicy::from_config(cfg);
+        let http_client = build_http_client(endpoint_policy.backchannel_https)
             .map_err(|e| DiscoveryError::HttpClient(e.to_string()))?;
 
-        let metadata = BffProviderMetadata::discover_async(issuer, &http_client)
-            .await
-            .map_err(|e| DiscoveryError::Discovery(e.to_string()))?;
+        let metadata = fetch_metadata(issuer, &http_client).await?;
+        endpoint_policy.validate(&metadata)?;
 
         // Ensure the provider supports at least one asymmetric ID-token signing alg.
         let allowed = Self::allowed_algs();
@@ -268,6 +392,7 @@ impl OidcRp {
             last_refresh: RwLock::new(Instant::now()),
             last_forced_refresh: RwLock::new(None),
             http_client,
+            endpoint_policy,
         })
     }
 
@@ -316,9 +441,17 @@ impl OidcRp {
         let issuer = self.inner.read().await.metadata.issuer().clone();
 
         // Fetch outside the write lock so we never hold the lock across an await.
-        let new_metadata = BffProviderMetadata::discover_async(issuer, &self.http_client)
-            .await
-            .map_err(|e| DiscoveryError::Discovery(e.to_string()))?;
+        let new_metadata = fetch_metadata(issuer, &self.http_client).await?;
+        self.install_metadata(new_metadata).await
+    }
+
+    /// Validate freshly fetched metadata and swap it in, together with a
+    /// client built from it. On refusal the cached metadata stays in use.
+    async fn install_metadata(
+        &self,
+        new_metadata: BffProviderMetadata,
+    ) -> Result<(), DiscoveryError> {
+        self.endpoint_policy.validate(&new_metadata)?;
 
         let new_client = build_client(
             new_metadata.clone(),
@@ -454,6 +587,12 @@ impl OidcRp {
     /// client and a one-hour JWKS TTL so the TTL never fires during unit tests.
     /// `last_refresh` is set to `now` so `refresh_if_stale` is a no-op for the
     /// life of the test.
+    ///
+    /// Deliberately permissive about URL schemes: no `https_only`, no metadata
+    /// check. The in-crate mock provider is `http://127.0.0.1` while
+    /// `test_config()` is an https deployment, so mirroring the production
+    /// rule here would break every mock-provider test. Test the rules through
+    /// [`EndpointPolicy`], [`build_http_client`] and `build()` instead.
     #[cfg(test)]
     pub(crate) fn for_tests(metadata: BffProviderMetadata) -> Self {
         let client_id = ClientId::new("test-client".to_owned());
@@ -461,12 +600,7 @@ impl OidcRp {
         let redirect_url =
             RedirectUrl::new("https://app.example.com/auth/callback".to_owned()).unwrap();
 
-        let http_client = openidconnect::reqwest::ClientBuilder::new()
-            .redirect(openidconnect::reqwest::redirect::Policy::none())
-            .timeout(HTTP_TIMEOUT)
-            .connect_timeout(HTTP_CONNECT_TIMEOUT)
-            .build()
-            .expect("test HTTP client must build");
+        let http_client = build_http_client(false).expect("test HTTP client must build");
 
         let client = build_client(
             metadata.clone(),
@@ -484,6 +618,10 @@ impl OidcRp {
             last_refresh: RwLock::new(Instant::now()),
             last_forced_refresh: RwLock::new(None),
             http_client,
+            endpoint_policy: EndpointPolicy {
+                browser_https: false,
+                backchannel_https: false,
+            },
         }
     }
 }
@@ -561,6 +699,241 @@ mod tests {
         let e = DiscoveryError::NoAsymmetricAlg("[HS256]".to_owned());
         assert!(e.to_string().contains("asymmetric"));
         assert!(e.to_string().contains("[HS256]"));
+
+        let e = DiscoveryError::InsecureEndpoint("token_endpoint must be https".to_owned());
+        assert!(e.to_string().contains("Unacceptable provider endpoint"));
+        assert!(e.to_string().contains("token_endpoint"));
+    }
+
+    // ── Endpoint transport rules ──────────────────────────────────────────────
+
+    const HTTPS_DEPLOYMENT: EndpointPolicy = EndpointPolicy {
+        browser_https: true,
+        backchannel_https: true,
+    };
+    const HTTPS_WITH_OPT_OUT: EndpointPolicy = EndpointPolicy {
+        browser_https: true,
+        backchannel_https: false,
+    };
+    const HTTP_DEPLOYMENT: EndpointPolicy = EndpointPolicy {
+        browser_https: false,
+        backchannel_https: false,
+    };
+
+    const HTTPS_AUTH: &str = "https://idp.example.com/authorize";
+    const HTTP_AUTH: &str = "http://idp.example.com/authorize";
+    const HTTPS_TOKEN: &str = "https://idp.example.com/token";
+    const HTTP_TOKEN: &str = "http://idp.example.com/token";
+
+    fn metadata_with(authorization_endpoint: &str, token_endpoint: &str) -> BffProviderMetadata {
+        let auth_url = openidconnect::AuthUrl::new(authorization_endpoint.to_owned()).unwrap();
+        let token_url = openidconnect::TokenUrl::new(token_endpoint.to_owned()).unwrap();
+        OidcRp::test_metadata(BffExtraProviderMetadata::default())
+            .set_authorization_endpoint(auth_url)
+            .set_token_endpoint(Some(token_url))
+    }
+
+    #[test]
+    fn endpoint_policy_follows_the_config() {
+        let flags = |b: crate::OidcBffConfigBuilder| {
+            let p = EndpointPolicy::from_config(&b.build().unwrap());
+            (p.browser_https, p.backchannel_https)
+        };
+        let base = crate::config::test_config_builder;
+
+        assert_eq!(flags(base()), (true, true));
+        assert_eq!(
+            flags(base().allow_insecure_idp_backchannel()),
+            (true, false)
+        );
+        assert_eq!(
+            flags(base().redirect_url("http://localhost/cb")),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn metadata_with_an_unacceptable_endpoint_is_refused_by_name() {
+        for (policy, auth, token, field) in [
+            (HTTPS_DEPLOYMENT, HTTPS_AUTH, HTTP_TOKEN, "token_endpoint"),
+            (
+                HTTPS_DEPLOYMENT,
+                HTTP_AUTH,
+                HTTPS_TOKEN,
+                "authorization_endpoint",
+            ),
+            (
+                HTTPS_WITH_OPT_OUT,
+                HTTP_AUTH,
+                HTTPS_TOKEN,
+                "authorization_endpoint",
+            ),
+            (
+                HTTP_DEPLOYMENT,
+                "javascript:alert(1)",
+                HTTP_TOKEN,
+                "authorization_endpoint",
+            ),
+        ] {
+            match policy.validate(&metadata_with(auth, token)) {
+                Err(DiscoveryError::InsecureEndpoint(msg)) => {
+                    assert!(msg.starts_with(field), "{policy:?} {auth} {token}: {msg}");
+                }
+                other => panic!("{policy:?} {auth} {token}: got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_with_acceptable_endpoints_passes() {
+        for (policy, auth, token) in [
+            (HTTPS_DEPLOYMENT, HTTPS_AUTH, HTTPS_TOKEN),
+            (HTTPS_WITH_OPT_OUT, HTTPS_AUTH, HTTP_TOKEN),
+            (HTTP_DEPLOYMENT, HTTP_AUTH, HTTP_TOKEN),
+            (HTTP_DEPLOYMENT, HTTPS_AUTH, HTTPS_TOKEN),
+        ] {
+            policy
+                .validate(&metadata_with(auth, token))
+                .unwrap_or_else(|e| panic!("{policy:?} {auth} {token}: {e}"));
+        }
+    }
+
+    /// Startup must run the check too, not only the refresh path. On an http
+    /// deployment, so that the http mock is an acceptable issuer.
+    #[actix_web::test]
+    async fn discover_refuses_an_unacceptable_authorization_endpoint() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        // Doubles as the key set: unknown fields are ignored in both.
+        let document = json!({
+            "issuer": issuer,
+            "authorization_endpoint": "javascript:alert(1)",
+            "token_endpoint": format!("{issuer}/token"),
+            "jwks_uri": format!("{issuer}/jwks"),
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+            "keys": [],
+        });
+        let server = actix_web::HttpServer::new(move || {
+            let document = document.clone();
+            actix_web::App::new().default_service(actix_web::web::to(move || {
+                let response = actix_web::HttpResponse::Ok().json(&document);
+                async { response }
+            }))
+        })
+        .workers(1)
+        .listen(listener)
+        .unwrap()
+        .run();
+        actix_web::rt::spawn(server);
+
+        let cfg = crate::config::test_config_builder()
+            .redirect_url("http://localhost/cb")
+            .issuer_url(issuer)
+            .build()
+            .unwrap();
+        match OidcRp::discover(&cfg).await.err() {
+            Some(DiscoveryError::InsecureEndpoint(msg)) => {
+                assert!(msg.starts_with("authorization_endpoint"), "{msg}");
+            }
+            other => panic!("expected InsecureEndpoint, got: {other:?}"),
+        }
+    }
+
+    #[actix_web::test]
+    async fn refused_metadata_leaves_the_previous_client_in_use() {
+        let mut rp = OidcRp::for_tests(metadata_with(HTTPS_AUTH, HTTPS_TOKEN));
+        rp.endpoint_policy = HTTPS_DEPLOYMENT;
+        let before = rp.client().await;
+
+        let err = rp
+            .install_metadata(metadata_with(HTTP_AUTH, HTTPS_TOKEN))
+            .await
+            .expect_err("a downgraded authorization endpoint must be refused");
+        assert!(matches!(err, DiscoveryError::InsecureEndpoint(_)), "{err}");
+        assert!(Arc::ptr_eq(&before, &rp.client().await));
+
+        // Acceptable metadata does get installed through the same path.
+        rp.install_metadata(metadata_with(HTTPS_AUTH, "https://idp.example.com/token2"))
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&before, &rp.client().await));
+    }
+
+    /// Serve an empty key set on a loopback port, counting requests.
+    async fn start_counting_jwks() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = actix_web::HttpServer::new(move || {
+            let counter = Arc::clone(&counter);
+            actix_web::App::new().default_service(actix_web::web::to(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { actix_web::HttpResponse::Ok().json(json!({ "keys": [] })) }
+            }))
+        })
+        .workers(1)
+        .listen(listener)
+        .unwrap()
+        .run();
+        actix_web::rt::spawn(server);
+        (format!("http://{addr}/jwks"), hits)
+    }
+
+    /// Run discovery with the document answered in-process (there is no TLS
+    /// mock) and every other request going through the crate's real client.
+    async fn discover_with_jwks_at(
+        jwks_uri: &str,
+        https_only: bool,
+    ) -> Result<BffProviderMetadata, DiscoveryError> {
+        let issuer = "https://idp.example.com";
+        let document = serde_json::to_vec(&json!({
+            "issuer": issuer,
+            "authorization_endpoint": HTTPS_AUTH,
+            "token_endpoint": HTTPS_TOKEN,
+            "jwks_uri": jwks_uri,
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        }))
+        .unwrap();
+        let real = build_http_client(https_only).unwrap();
+        let client = move |req: openidconnect::HttpRequest| {
+            let (real, document) = (real.clone(), document.clone());
+            async move {
+                if req.uri().path().ends_with("/openid-configuration") {
+                    return Ok(openidconnect::HttpResponse::new(document));
+                }
+                openidconnect::AsyncHttpClient::call(&real, req).await
+            }
+        };
+        fetch_metadata(IssuerUrl::new(issuer.to_owned()).unwrap(), &client).await
+    }
+
+    #[actix_web::test]
+    async fn http_key_set_is_never_fetched_when_https_is_required() {
+        let (jwks_uri, hits) = start_counting_jwks().await;
+
+        let err = discover_with_jwks_at(&jwks_uri, true)
+            .await
+            .expect_err("an http jwks_uri must fail discovery");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // The operator has to be able to tell which endpoint was refused.
+        assert!(matches!(err, DiscoveryError::Discovery(_)), "{err}");
+        assert!(err.to_string().contains(&jwks_uri), "{err}");
+        assert!(err.to_string().contains("scheme"), "{err}");
+    }
+
+    #[actix_web::test]
+    async fn http_key_set_is_fetched_when_https_is_not_required() {
+        let (jwks_uri, hits) = start_counting_jwks().await;
+
+        discover_with_jwks_at(&jwks_uri, false).await.unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     // ── allowed_algs ─────────────────────────────────────────────────────────

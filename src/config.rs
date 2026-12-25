@@ -36,6 +36,14 @@ pub enum ConfigError {
     /// an opaque origin.
     #[error("Invalid redirect URL: {0}")]
     InvalidRedirectUrl(String),
+    /// `issuer_url` was unparsable, used a non-http(s) scheme, or was plain
+    /// http while `redirect_url` is https.
+    ///
+    /// The last case has no opt-out:
+    /// [`OidcBffConfigBuilder::allow_insecure_idp_backchannel`] does not cover
+    /// the issuer. Use the provider's public https issuer URL.
+    #[error("Invalid issuer URL: {0}")]
+    InvalidIssuerUrl(String),
     /// `post_logout_redirect_url` was unparsable, used a non-http(s)
     /// scheme, had an opaque origin, or was plain http while `redirect_url`
     /// is https.
@@ -96,6 +104,11 @@ pub struct OidcBffConfig {
     /// in a getter — it exists precisely so the per-request CSRF check does
     /// not re-parse a URL.
     pub(crate) allowed_origin: String,
+    /// Operator opt-out set by
+    /// [`OidcBffConfigBuilder::allow_insecure_idp_backchannel`]. Never read
+    /// it directly to decide on a scheme — go through
+    /// [`Self::idp_backchannel_requires_https`].
+    allow_insecure_idp_backchannel: bool,
     /// Scopes to request from the IdP.
     scopes: Vec<String>,
     /// JWKS metadata refresh interval in seconds. Not configurable via the
@@ -406,6 +419,19 @@ impl OidcBffConfig {
         Duration::from_secs(self.max_session_lifetime_secs.unsigned_abs())
     }
 
+    /// Whether the server's own calls to the provider's token, key-set and
+    /// revocation endpoints must use https.
+    ///
+    /// The single source of that decision: the HTTP client, the provider
+    /// metadata check and logout's revocation guard all ask here, so the
+    /// opt-out cannot apply to one and not another. It says nothing about the
+    /// issuer or the browser-facing endpoints, which follow
+    /// [`Self::cookie_secure`] alone.
+    #[inline]
+    pub(crate) fn idp_backchannel_requires_https(&self) -> bool {
+        self.cookie_secure && !self.allow_insecure_idp_backchannel
+    }
+
     /// [`Self::pre_auth_ttl`] in whole seconds, for internal call sites that
     /// want `i64` directly rather than repeating the `Duration` conversion.
     #[inline]
@@ -497,10 +523,15 @@ pub struct OidcBffConfigBuilder {
     post_auth_ttl: Option<Duration>,
     max_session_lifetime: Option<Duration>,
     session_expiry: Option<SessionExpiry>,
+    allow_insecure_idp_backchannel: bool,
 }
 
 impl OidcBffConfigBuilder {
     /// The OIDC provider's issuer URL, used for discovery. Required.
+    ///
+    /// Must be an http(s) URL, and https when `redirect_url` is https;
+    /// anything else fails [`Self::build`] with
+    /// [`ConfigError::InvalidIssuerUrl`]. Surrounding whitespace is trimmed.
     #[must_use]
     pub fn issuer_url(mut self, issuer_url: impl Into<String>) -> Self {
         self.issuer_url = Some(issuer_url.into());
@@ -717,10 +748,36 @@ impl OidcBffConfigBuilder {
         self
     }
 
+    /// Permit plain http for the provider endpoints the **server** calls —
+    /// token, key set (`jwks_uri`) and revocation — on an https deployment.
+    ///
+    /// Off by default: when `redirect_url` is https, a provider that
+    /// advertises an http token or key-set endpoint fails discovery, and
+    /// revocation at an http endpoint is skipped. Set this only when those
+    /// endpoints are reached over a network hop you trust, such as an internal
+    /// service URL or a mesh sidecar. [`Self::build`] logs a warning on every
+    /// start while it is set.
+    ///
+    /// **What you accept:** the client secret, authorization codes and tokens
+    /// cross that hop in cleartext, and the hop is trusted for the provider's
+    /// signing keys — whoever controls it can substitute the key set and forge
+    /// ID tokens, i.e. log in as anyone.
+    ///
+    /// It never covers the issuer, the discovery document, the authorization
+    /// endpoint or the end-session endpoint: those stay https on an https
+    /// deployment. It has no effect when `redirect_url` is http, where plain
+    /// http is already accepted.
+    #[must_use]
+    pub fn allow_insecure_idp_backchannel(mut self) -> Self {
+        self.allow_insecure_idp_backchannel = true;
+        self
+    }
+
     /// Validate every field and construct the immutable [`OidcBffConfig`].
     ///
     /// Validates in a fixed order — `redirect_url` first, then the fields
     /// derived from it (`cookie_secure`, `cookie_name`, `allowed_origin`),
+    /// then `issuer_url` (which must be https when `redirect_url` is),
     /// then everything that depends on those — regardless of the order
     /// setters were called in. Required-field presence is checked first and
     /// reported together via [`ConfigError::MissingFields`]; value
@@ -758,7 +815,7 @@ impl OidcBffConfigBuilder {
         if !missing.is_empty() {
             return Err(ConfigError::MissingFields(missing));
         }
-        let issuer_url = self.issuer_url.expect("checked above");
+        let issuer_url_raw = self.issuer_url.expect("checked above");
         let client_id = self.client_id.expect("checked above");
         let client_secret = self.client_secret.expect("checked above");
         let redirect_url_raw = self.redirect_url.expect("checked above");
@@ -800,6 +857,32 @@ impl OidcBffConfigBuilder {
                 ));
             }
         };
+
+        // ---- issuer_url (depends on cookie_secure) ----
+        //
+        // Only trimmed, never normalized: discovery compares this string with
+        // the `issuer` in the provider's document.
+        let issuer_url = issuer_url_raw.trim().to_string();
+        let parsed_issuer = Url::parse(&issuer_url).map_err(|e| {
+            ConfigError::InvalidIssuerUrl(format!("issuer_url is not a valid URL: {e}"))
+        })?;
+        match parsed_issuer.scheme() {
+            "https" => {}
+            "http" if !cookie_secure => {}
+            // Deliberately not relaxed by allow_insecure_idp_backchannel:
+            // every endpoint URL is only as trustworthy as the discovery
+            // document that names it.
+            "http" => {
+                return Err(ConfigError::InvalidIssuerUrl(
+                    "issuer_url must be https when redirect_url is https".to_string(),
+                ));
+            }
+            scheme => {
+                return Err(ConfigError::InvalidIssuerUrl(format!(
+                    "issuer_url scheme must be http or https, got {scheme:?}"
+                )));
+            }
+        }
 
         // ---- session key ----
         let session_key = match self.session_key_source.expect("checked above") {
@@ -939,6 +1022,16 @@ impl OidcBffConfigBuilder {
         // ---- session expiry ----
         let session_expiry = self.session_expiry.unwrap_or_default();
 
+        // ---- back-channel opt-out ----
+        if self.allow_insecure_idp_backchannel {
+            log::warn!(
+                "allow_insecure_idp_backchannel() is in effect for issuer {issuer_url:?} — \
+                 plain http is accepted for the provider's token, key-set and revocation \
+                 endpoints. Whoever controls that network hop can read the client secret \
+                 and tokens, and can forge ID tokens."
+            );
+        }
+
         Ok(OidcBffConfig {
             issuer_url,
             client_id,
@@ -948,6 +1041,7 @@ impl OidcBffConfigBuilder {
             cookie_name,
             cookie_secure,
             allowed_origin,
+            allow_insecure_idp_backchannel: self.allow_insecure_idp_backchannel,
             scopes,
             jwks_ttl_secs: 900,
             pre_auth_ttl_secs,
@@ -1165,6 +1259,129 @@ mod tests {
             }
             other => panic!("expected MissingFields, got: {other}"),
         }
+    }
+
+    // ── issuer_url ────────────────────────────────────────────────────────
+
+    fn issuer_error(builder: super::OidcBffConfigBuilder) -> String {
+        match builder.build().err() {
+            Some(super::ConfigError::InvalidIssuerUrl(msg)) => msg,
+            Some(other) => panic!("expected InvalidIssuerUrl, got: {other}"),
+            None => panic!("expected InvalidIssuerUrl, but build() succeeded"),
+        }
+    }
+
+    #[test]
+    fn http_issuer_is_rejected_on_an_https_deployment_in_either_setter_order() {
+        let issuer = "http://idp.example.com";
+        let redirect = "https://app.example.com/auth/callback";
+
+        issuer_error(
+            test_config_builder()
+                .issuer_url(issuer)
+                .redirect_url(redirect),
+        );
+        issuer_error(
+            test_config_builder()
+                .redirect_url(redirect)
+                .issuer_url(issuer),
+        );
+        // The issuer is set while the redirect URL is still http.
+        issuer_error(
+            test_config_builder()
+                .redirect_url("http://app.example.com/auth/callback")
+                .issuer_url(issuer)
+                .redirect_url(redirect),
+        );
+    }
+
+    #[test]
+    fn backchannel_opt_out_does_not_cover_the_issuer() {
+        issuer_error(
+            test_config_builder()
+                .issuer_url("http://idp.example.com")
+                .allow_insecure_idp_backchannel(),
+        );
+    }
+
+    #[test]
+    fn issuer_must_be_an_http_or_https_url_on_every_deployment() {
+        for redirect in [
+            "https://app.example.com/auth/callback",
+            "http://app.example.com/auth/callback",
+        ] {
+            for issuer in ["ftp://idp.example.com", "idp.example.com", "https://"] {
+                issuer_error(
+                    test_config_builder()
+                        .redirect_url(redirect)
+                        .issuer_url(issuer),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn issuer_scheme_may_match_or_exceed_the_deployment() {
+        for (redirect, issuer) in [
+            ("http://localhost:8080/cb", "http://localhost:9000"),
+            ("http://localhost:8080/cb", "https://idp.example.com"),
+            ("https://app.example.com/cb", "https://idp.example.com"),
+        ] {
+            let cfg = test_config_builder()
+                .redirect_url(redirect)
+                .issuer_url(issuer)
+                .build()
+                .unwrap();
+            assert_eq!(cfg.issuer_url(), issuer);
+        }
+    }
+
+    /// Only the whitespace goes: the string must otherwise stay exactly as
+    /// configured, because discovery compares it with the document's `issuer`.
+    #[test]
+    fn issuer_url_is_returned_trimmed_and_otherwise_verbatim() {
+        for issuer in ["https://idp.example.com", "https://idp.example.com/realm/"] {
+            let cfg = test_config_builder()
+                .issuer_url(format!("  {issuer}\n"))
+                .build()
+                .unwrap();
+            assert_eq!(cfg.issuer_url(), issuer);
+        }
+    }
+
+    // ── allow_insecure_idp_backchannel ────────────────────────────────────
+
+    #[test]
+    fn backchannel_requires_https_only_on_https_without_the_opt_out() {
+        let http = || test_config_builder().redirect_url("http://app.example.com/auth/callback");
+
+        assert!(test_config().idp_backchannel_requires_https());
+        for builder in [
+            test_config_builder().allow_insecure_idp_backchannel(),
+            http(),
+            http().allow_insecure_idp_backchannel(),
+        ] {
+            assert!(!builder.build().unwrap().idp_backchannel_requires_https());
+        }
+    }
+
+    #[test]
+    fn backchannel_opt_out_is_announced_with_a_warning() {
+        crate::test_support::init_log_capture();
+        let with = "https://opt-out-warning-5d1e.example.com";
+        let without = "https://opt-out-warning-absent-5d1e.example.com";
+        test_config_builder()
+            .issuer_url(with)
+            .allow_insecure_idp_backchannel()
+            .build()
+            .unwrap();
+        test_config_builder().issuer_url(without).build().unwrap();
+
+        let lines = crate::test_support::captured_logs(with);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("WARN "), "{lines:?}");
+        assert!(lines[0].contains("allow_insecure_idp_backchannel"));
+        assert!(crate::test_support::captured_logs(without).is_empty());
     }
 
     // ── Hostile setter ordering ────────────────────────────────────────────

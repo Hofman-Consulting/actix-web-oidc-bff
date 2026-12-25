@@ -1,8 +1,12 @@
 use actix_session::Session;
 use actix_web::{web, HttpRequest, HttpResponse};
 use openidconnect::url::Url;
-use openidconnect::{core::CoreRevocableToken, AccessToken, RefreshToken, RevocationUrl};
+use openidconnect::{
+    core::CoreRevocableToken, http::Uri, AccessToken, AsyncHttpClient, HttpRequest as IdpRequest,
+    RefreshToken, RevocationUrl,
+};
 use serde_json::json;
+use thiserror::Error;
 
 use crate::config::OidcBffConfig;
 use crate::csrf::ensure_same_origin_against;
@@ -18,8 +22,10 @@ use crate::session_state::{ACCESS_TOKEN, ID_TOKEN, REFRESH_TOKEN};
 /// 1. CSRF check via `ensure_same_origin_against`.
 /// 2. Read `id_token`, `refresh_token`, `access_token` from session **before**
 ///    purging — they are gone once `session.purge()` is called.
-/// 3. Parse the `end_session_endpoint` URL **before** purging; a malformed URL
-///    degrades to 204 but does not prevent revocation from running.
+/// 3. Parse the `end_session_endpoint` URL **before** purging; a malformed URL,
+///    or one whose scheme is unacceptable (not http(s), or not https on an
+///    https deployment), degrades to 204 but does not prevent revocation from
+///    running.
 /// 4. Revoke the best available token (refresh preferred over access) via
 ///    `revoke_best_effort`, using the crate's shared redirect-disabled, timeout-
 ///    configured HTTP client.  Failures are logged and swallowed.
@@ -30,7 +36,7 @@ use crate::session_state::{ACCESS_TOKEN, ID_TOKEN, REFRESH_TOKEN};
 /// - `200` with `{"idp_logout_url": "..."}` — session purged; frontend should
 ///   navigate to the URL to also end the IdP session.
 /// - `204` — session purged; provider advertises no `end_session_endpoint`, or
-///   its URL is malformed.
+///   its URL is malformed or has an unacceptable scheme.
 pub async fn logout(
     req: HttpRequest,
     session: Session,
@@ -45,12 +51,19 @@ pub async fn logout(
     let refresh_token: Option<String> = session.get::<String>(REFRESH_TOKEN).ok().flatten();
     let access_token: Option<String> = session.get::<String>(ACCESS_TOKEN).ok().flatten();
 
-    // 3. Resolve the end-session URL before purging.  A malformed endpoint
+    // 3. Resolve the end-session URL before purging.  An unusable endpoint
     //    degrades gracefully to 204; revocation still runs (not gated on this).
     let end_session_url = oidc.end_session_endpoint().await.and_then(|endpoint| {
         build_end_session_url(&endpoint, id_token_hint.as_deref(), &cfg).map_or_else(
             |e| {
-                log::warn!("Malformed end_session_endpoint {endpoint:?}, degrading to 204: {e}");
+                match e {
+                    EndSessionUrlError::Malformed(e) => log::warn!(
+                        "Malformed end_session_endpoint {endpoint:?}, degrading to 204: {e}"
+                    ),
+                    EndSessionUrlError::UnacceptableScheme => log::warn!(
+                        "Refusing end_session_endpoint {endpoint:?}, degrading to 204: {e}"
+                    ),
+                }
                 None
             },
             Some,
@@ -83,14 +96,32 @@ pub async fn logout(
     }
 }
 
+/// Why an advertised `end_session_endpoint` cannot be handed to the browser.
+#[derive(Debug, Error)]
+enum EndSessionUrlError {
+    #[error(transparent)]
+    Malformed(#[from] openidconnect::url::ParseError),
+    #[error("scheme must be http or https, and https when redirect_url is https")]
+    UnacceptableScheme,
+}
+
 /// Build the IdP end-session URL with `id_token_hint`, `client_id`, and
 /// optionally `post_logout_redirect_uri` appended as query parameters.
+///
+/// The browser navigates to the result and it carries the ID token, so the
+/// scheme rule follows `cookie_secure` alone: the back-channel opt-out does
+/// not apply here.
 fn build_end_session_url(
     endpoint: &str,
     id_token_hint: Option<&str>,
     cfg: &OidcBffConfig,
-) -> Result<String, openidconnect::url::ParseError> {
+) -> Result<String, EndSessionUrlError> {
     let mut url = Url::parse(endpoint)?;
+    match url.scheme() {
+        "https" => {}
+        "http" if !cfg.cookie_secure() => {}
+        _ => return Err(EndSessionUrlError::UnacceptableScheme),
+    }
     {
         let mut pairs = url.query_pairs_mut();
         if let Some(hint) = id_token_hint {
@@ -125,8 +156,8 @@ fn pick_revocable(
 /// (fail-closed on transmission; the caller then skips revocation, which is
 /// the safe direction — it avoids sending the token over an insecure channel).
 ///
-/// Note: this guard is inactive when `cookie_secure == false` (http dev
-/// deployments). Production must run https.
+/// Whether the guard applies at all is decided by
+/// [`OidcBffConfig::idp_backchannel_requires_https`].
 fn endpoint_is_https(endpoint: &str) -> bool {
     Url::parse(endpoint)
         .map(|u| u.scheme() == "https")
@@ -154,25 +185,42 @@ async fn revoke_best_effort(
         return;
     };
 
-    // Defense-in-depth: reject a non-https revocation endpoint when the issuer
-    // is configured with an https redirect URL (the most common production case).
-    // An attacker that can redirect the revocation request via http could observe
-    // the token in transit.
-    if cfg.cookie_secure() && !endpoint_is_https(endpoint_str) {
+    // Over plain http, anyone on the path could read the token and the client
+    // secret. Only an http deployment or the explicit opt-out allows that.
+    if cfg.idp_backchannel_requires_https() && !endpoint_is_https(endpoint_str) {
         log::warn!(
             "Skipping revocation: endpoint {endpoint_str:?} is not HTTPS \
-             but the issuer redirect URL uses HTTPS"
+             but redirect_url is"
         );
         return;
     }
 
-    let revocation_url = match RevocationUrl::new(endpoint_str.to_owned()) {
+    let mut revocation_url = match Url::parse(endpoint_str) {
         Ok(u) => u,
         Err(e) => {
             log::warn!("Invalid revocation endpoint {endpoint_str:?}: {e}");
             return;
         }
     };
+
+    // The library refuses to build a request for a non-https revocation URL,
+    // with no way to turn that off. The guard above has already decided that
+    // http is allowed here, so build the request for the https twin of the
+    // URL and put the real one back when sending. If the second half were ever
+    // lost, the request would fail its TLS handshake rather than leak.
+    let mut plain_http_uri: Option<Uri> = None;
+    if revocation_url.scheme() == "http" {
+        match revocation_url.as_str().parse() {
+            Ok(uri) => plain_http_uri = Some(uri),
+            Err(e) => {
+                log::warn!("Invalid revocation endpoint {endpoint_str:?}: {e}");
+                return;
+            }
+        }
+        // Infallible for http → https.
+        let _ = revocation_url.set_scheme("https");
+    }
+    let revocation_url = RevocationUrl::from_url(revocation_url);
 
     // `set_revocation_url` is a consuming typestate transition — clone one copy
     // of the cached client so the shared Arc is not consumed.
@@ -189,7 +237,13 @@ async fn revoke_best_effort(
     };
 
     // Use the shared HTTP client — redirect-disabled, timeout-configured.
-    if let Err(e) = revoke_request.request_async(oidc.http_client()).await {
+    let send = |mut request: IdpRequest| {
+        if let Some(uri) = &plain_http_uri {
+            *request.uri_mut() = uri.clone();
+        }
+        oidc.http_client().call(request)
+    };
+    if let Err(e) = revoke_request.request_async(&send).await {
         log::warn!("Token revocation at {endpoint_str:?} failed: {e}");
     }
 }
@@ -412,6 +466,191 @@ mod tests {
             resp.status(),
             actix_web::http::StatusCode::NO_CONTENT,
             "malformed end_session_endpoint must degrade to 204"
+        );
+    }
+
+    // ── logout — end_session_endpoint scheme ─────────────────────────────────
+
+    const HTTPS_APP: &str = "https://app.example.com/auth/callback";
+    const HTTP_APP: &str = "http://app.example.com/auth/callback";
+
+    /// Records the `Authorization` header and body of every request it gets.
+    #[derive(Clone, Default)]
+    struct RecordingEndpoint(std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>);
+
+    impl RecordingEndpoint {
+        /// Start listening on a loopback port; returns the plain-http URL.
+        async fn start(&self) -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let this = self.clone();
+            let server = actix_web::HttpServer::new(move || {
+                let this = this.clone();
+                actix_web::App::new().route(
+                    "/revoke",
+                    web::post().to(move |req: HttpRequest, body: String| {
+                        let auth = req
+                            .headers()
+                            .get("Authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        this.0.lock().unwrap().push((auth, body));
+                        async { HttpResponse::Ok().finish() }
+                    }),
+                )
+            })
+            .workers(1)
+            .listen(listener)
+            .unwrap()
+            .run();
+            actix_web::rt::spawn(server);
+            format!("http://{addr}/revoke")
+        }
+
+        fn requests(&self) -> Vec<(String, String)> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// Log out of a session holding an ID token and a refresh token, against a
+    /// provider with these endpoints. Returns status and body, after checking
+    /// that the session was purged.
+    async fn logout_with(
+        cfg: OidcBffConfig,
+        end_session_endpoint: Option<&str>,
+        revocation_endpoint: Option<&str>,
+        id_token: &str,
+    ) -> (actix_web::http::StatusCode, String) {
+        let rp = OidcRp::for_tests(OidcRp::test_metadata(BffExtraProviderMetadata {
+            end_session_endpoint: end_session_endpoint.map(str::to_owned),
+            revocation_endpoint: revocation_endpoint.map(str::to_owned),
+        }));
+        let req = req_with(&[("Sec-Fetch-Site", "same-origin")]);
+        let session = req.get_session();
+        session.insert("sub", "user-123").unwrap();
+        session.insert(ID_TOKEN, id_token).unwrap();
+        session.insert(REFRESH_TOKEN, "the-refresh-token").unwrap();
+
+        let resp = logout(
+            req,
+            session.clone(),
+            web::Data::new(rp),
+            web::Data::new(cfg),
+        )
+        .await
+        .expect("logout must not error");
+        assert!(session.entries().is_empty(), "session must be purged");
+
+        let status = resp.status();
+        let body = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    fn cfg_for(redirect_url: &str) -> crate::OidcBffConfigBuilder {
+        crate::config::test_config_builder().redirect_url(redirect_url)
+    }
+
+    #[actix_web::test]
+    async fn logout_never_returns_an_unacceptable_end_session_url() {
+        crate::test_support::init_log_capture();
+        let id_token = "id-token-sentinel-c41f0b7d92e64a5f8d3b";
+
+        for (n, (app, opt_out, endpoint)) in [
+            (HTTPS_APP, false, "javascript:alert('es-7a10')"),
+            (HTTP_APP, false, "javascript:alert('es-7a11')"),
+            (HTTP_APP, false, "data:text/html,es-7a12"),
+            (HTTPS_APP, false, "http://idp.example.com/es-7a13"),
+            // The back-channel opt-out does not cover the browser.
+            (HTTPS_APP, true, "http://idp.example.com/es-7a14"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // The revocation mock is http, so it is only reachable where the
+            // back channel may be http.
+            let revocation = RecordingEndpoint::default();
+            let revocation_url = revocation.start().await;
+            let mut cfg = cfg_for(app);
+            if opt_out {
+                cfg = cfg.allow_insecure_idp_backchannel();
+            }
+            let cfg = cfg.build().unwrap();
+            let revocation_allowed = !cfg.idp_backchannel_requires_https();
+
+            let (status, body) =
+                logout_with(cfg, Some(endpoint), Some(&revocation_url), id_token).await;
+
+            assert_eq!(status, 204, "{app} {endpoint}");
+            assert_eq!(body, "", "{app} {endpoint}");
+            assert_eq!(
+                revocation.requests().len(),
+                usize::from(revocation_allowed),
+                "revocation must not depend on the end-session URL: {app} {endpoint}"
+            );
+            let lines = crate::test_support::captured_logs(&format!("es-7a1{n}"));
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with("WARN "), "{lines:?}");
+        }
+        assert!(crate::test_support::captured_logs(id_token).is_empty());
+    }
+
+    #[actix_web::test]
+    async fn logout_returns_an_acceptable_end_session_url() {
+        for (app, endpoint) in [
+            (HTTPS_APP, "https://idp.example.com/logout"),
+            (HTTP_APP, "https://idp.example.com/logout"),
+            (HTTP_APP, "http://idp.example.com/logout"),
+        ] {
+            let cfg = cfg_for(app).build().unwrap();
+            let (status, body) = logout_with(cfg, Some(endpoint), None, "the-id-token").await;
+            assert_eq!(status, 200, "{app} {endpoint}");
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let url = json["idp_logout_url"].as_str().unwrap();
+            assert!(url.starts_with(&format!("{endpoint}?")), "{url}");
+        }
+    }
+
+    // ── logout — revocation transport ─────────────────────────────────────────
+
+    /// The OAuth library refuses a non-https revocation URL by itself, so this
+    /// has to see the request arrive, not just the guard let it through.
+    #[actix_web::test]
+    async fn logout_revokes_over_http_where_the_back_channel_may_be_http() {
+        for builder in [
+            cfg_for(HTTPS_APP).allow_insecure_idp_backchannel(),
+            cfg_for(HTTP_APP),
+        ] {
+            let revocation = RecordingEndpoint::default();
+            let url = revocation.start().await;
+            let (status, _) =
+                logout_with(builder.build().unwrap(), None, Some(&url), "the-id-token").await;
+
+            assert_eq!(status, 204);
+            let requests = revocation.requests();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            let (auth, body) = &requests[0];
+            assert!(auth.starts_with("Basic "), "client must authenticate");
+            assert!(body.contains("token=the-refresh-token"), "{body}");
+            assert!(body.contains("token_type_hint=refresh_token"), "{body}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn logout_skips_http_revocation_without_the_opt_out() {
+        crate::test_support::init_log_capture();
+        let revocation = RecordingEndpoint::default();
+        let url = revocation.start().await;
+
+        let (status, _) = logout_with(test_cfg(), None, Some(&url), "the-id-token").await;
+
+        assert_eq!(status, 204);
+        assert!(revocation.requests().is_empty());
+        let lines = crate::test_support::captured_logs(&url);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("WARN Skipping revocation"),
+            "{lines:?}"
         );
     }
 

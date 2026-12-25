@@ -551,7 +551,7 @@ infallible; all validation happens in `build()`, which returns `ConfigError`.
 
 | Setter | Required | Default | Description |
 |---|---|---|---|
-| `issuer_url(..)` | yes | — | Issuer URL used for discovery. |
+| `issuer_url(..)` | yes | — | Issuer URL used for discovery. Must be http(s), and `https` when `redirect_url` is; there is no opt-out. See [Provider endpoints must be https](#provider-endpoints-must-be-https). |
 | `client_id(..)` | yes | — | OAuth client id. |
 | `client_secret(..)` | yes | — | OAuth client secret (confidential client). No public getter — the config will not hand it back. |
 | `redirect_url(..)` | yes | — | Public URL of `/auth/callback`. Its scheme decides cookie security (`https` → `__Host-` + `Secure`); its origin is the CSRF reference origin. |
@@ -566,6 +566,7 @@ infallible; all validation happens in `build()`, which returns `ConfigError`.
 | `post_auth_ttl(..)` | no | 8 h | Authenticated session TTL. Additionally must be **at most `max_session_lifetime`** — a larger value fails `build()`. |
 | `max_session_lifetime(..)` | no | 7 days | Absolute session lifetime, measured from login. The session dies at `login_at + this`, whatever the expiry policy or ongoing activity. |
 | `session_expiry(..)` | no | `SessionExpiry::Fixed` | `Fixed` (post-auth TTL counts down from login) or `Sliding` (TTL refreshed on every authenticated request). See [Security notes](#security-notes). |
+| `allow_insecure_idp_backchannel()` | no | off | Accept plain http for the provider's token, key-set and revocation endpoints on an https deployment. Read [Provider endpoints must be https](#provider-endpoints-must-be-https) first. |
 
 \* One of the three session-key setters is required; there is no default key.
 
@@ -588,6 +589,33 @@ not settable: a long JWKS cache keeps revoked IdP signing keys trusted.
   units mistake in one direction (`from_secs(600_000)` when you meant minutes),
   the lower bound catches the same mistake in the other
   (`from_millis(600)` when you meant seconds).
+
+### Provider endpoints must be https
+
+When `redirect_url` is https, so must everything the crate exchanges with the
+identity provider be:
+
+| Endpoint | If it is not https | `allow_insecure_idp_backchannel()` |
+|---|---|---|
+| Issuer / discovery document | `build()` fails with `ConfigError::InvalidIssuerUrl` | no effect |
+| `authorization_endpoint` | discovery fails with `DiscoveryError::InsecureEndpoint` | no effect |
+| `token_endpoint` | discovery fails with `DiscoveryError::InsecureEndpoint` | http accepted |
+| `jwks_uri` | discovery fails with `DiscoveryError::Discovery`, naming the refused URL | http accepted |
+| `revocation_endpoint` | revocation is skipped with a warning; logout completes | http accepted |
+| `end_session_endpoint` | logout returns 204 without a logout URL, with a warning | no effect |
+
+The same rules apply when the metadata is refreshed at runtime; a refused
+refresh logs a warning and keeps the previous metadata in use. With an http
+`redirect_url` (local development) plain http is accepted everywhere, but the
+issuer, `authorization_endpoint` and `end_session_endpoint` must still be
+http(s) — never `javascript:` or `data:`.
+
+`allow_insecure_idp_backchannel()` exists for deployments that reach the
+provider over a network hop they trust, such as an internal service URL or a
+mesh sidecar. **The hop is then trusted for the provider's signing keys**:
+whoever controls it can forge ID tokens and log in as anyone, besides reading
+the client secret and tokens. `build()` logs a warning on every start while it
+is set.
 
 ### Blank required fields are missing fields
 
@@ -770,6 +798,13 @@ same way: drain and delete all rows again.
 - **Tokens stay server-side.** `access_token`, `refresh_token`, and
   `id_token` are stored in the session and are never exposed by `/auth/me` or
   the `Auth` extractor.
+- **Provider traffic is https on an https deployment.** The crate refuses an
+  http issuer and http provider endpoints, so the client secret, authorization
+  codes and tokens are not sent in cleartext, and the browser is never handed a
+  non-http(s) logout URL. `allow_insecure_idp_backchannel()` relaxes this for
+  the token, key-set and revocation endpoints only, at the price of trusting
+  that network hop for the signing keys. See [Provider endpoints must be
+  https](#provider-endpoints-must-be-https).
 - **Encrypt the session store at rest.** With `DbSessionStore`, the session
   state (which includes bearer tokens) is stored as JSON in *your*
   repository — treat it as secret material.

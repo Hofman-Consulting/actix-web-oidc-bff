@@ -36,6 +36,10 @@ See proposal.md — Why. `cookie_secure` (derived from `redirect_url` in `build(
 
 **D9 — `OidcRp::for_tests` stays permissive.** It builds a client without `https_only` and skips the metadata check. The in-crate mock provider is `http://127.0.0.1` while `test_config()` uses an https redirect; mirroring the production rule there would break every existing mock-provider test and the ones other changes add. The rules in this change are tested through the validation function, `build()`, and `discover()` in `tests/login_variants.rs`.
 
+**D10 — Revocation over http bypasses the library's own https check (found during implementation).** `oauth2` 5.0 returns `ConfigurationError::InsecureUrl` for every non-https revocation URL (`revocation.rs:64`, citing RFC 7009) and offers no switch, so changing the guard's predicate (D6) alone would leave the opt-out without effect on revocation. Once the guard has allowed http, the request is built for the https twin of the URL and the advertised URI is restored when it is sent through the shared client. This reuses the library's client authentication and body encoding; losing the second half fails a TLS handshake instead of leaking. It also makes revocation work on http deployments, where it was documented but never happened. Alternative: build the request by hand — rejected, it duplicates client authentication.
+
+**D11 — `DiscoveryError::Discovery` carries the cause chain of a failed request (found during implementation).** The library's text is only "Request failed", so D2's "message from the HTTP client" never reached the operator. The chain names the refused URL and the reason.
+
 ## Risks / Trade-offs
 
 - [https app + http issuer breaks at startup, with no way around it] → intended; the fix is the provider's public https issuer URL.

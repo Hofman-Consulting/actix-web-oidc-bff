@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+> **Breaking** for https deployments whose identity provider uses plain http
+> anywhere. Before upgrading, check that your issuer URL is https and look at
+> the endpoints in `curl <issuer>/.well-known/openid-configuration`.
+
+### Added
+
+- **`OidcBffConfigBuilder::allow_insecure_idp_backchannel()`**: accept plain
+  http for the provider's token, key-set and revocation endpoints on an https
+  deployment, for providers reached over a trusted hop (internal service URL,
+  mesh sidecar). Off by default; logs a warning on every start while set. That
+  hop is then trusted for the provider's signing keys. It does not cover the
+  issuer, discovery, or the authorization and end-session endpoints.
+- `ConfigError::InvalidIssuerUrl` and `DiscoveryError::InsecureEndpoint`.
+
+### Changed
+
+- **Breaking: `build()` validates `issuer_url`.** It must be an http(s) URL,
+  and https when `redirect_url` is https. There is no opt-out: use the
+  provider's public https issuer URL. `issuer_url()` now returns the value with
+  surrounding whitespace trimmed.
+- **Breaking: provider endpoints must be https on an https deployment.**
+  Discovery fails when `authorization_endpoint`, `token_endpoint` or `jwks_uri`
+  is plain http; a later metadata refresh that returns one is refused and the
+  previous metadata stays in use. `allow_insecure_idp_backchannel()` permits
+  http for the token and key-set endpoints.
+- **Breaking: `DiscoveryError` is `#[non_exhaustive]`.**
+- `DiscoveryError::Discovery` now names the URL and the cause of a failed
+  request instead of only "Request failed".
+
+### Fixed
+
+- Logout no longer returns an `end_session_endpoint` that is not http(s) (such
+  as `javascript:`), or one that is plain http on an https deployment. It
+  responds 204 with a warning, as it already did for a malformed endpoint.
+- Token revocation at an http endpoint now works on an http deployment. It was
+  documented as allowed there, but the OAuth library refused the URL and the
+  token was never revoked.
+
 ## [0.6.0] - 2026-12-11
 
 > **Breaking.** Every `DbSessionStore` user is logged out once. Deploy with a

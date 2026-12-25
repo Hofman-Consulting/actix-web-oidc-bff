@@ -75,7 +75,9 @@ async fn test_state() -> (Arc<bff::OidcRp>, Arc<bff::OidcBffConfig>) {
         .issuer_url(issuer)
         .client_id("test-client")
         .client_secret("test-secret")
-        .redirect_url("https://app.example.com/auth/callback")
+        // An http deployment: the mock IdP is plain http, and an https
+        // redirect URL would make `build()` reject its issuer.
+        .redirect_url("http://app.example.com/auth/callback")
         .generate_ephemeral_session_key()
         .build()
         .expect("valid config");
@@ -136,7 +138,7 @@ async fn login_route_variant_carries_extra_params_and_pkce() {
     assert_eq!(params["client_id"], "test-client");
     assert_eq!(
         params["redirect_uri"],
-        "https://app.example.com/auth/callback"
+        "http://app.example.com/auth/callback"
     );
     assert_eq!(params["code_challenge_method"], "S256");
     assert!(!params["code_challenge"].is_empty());
