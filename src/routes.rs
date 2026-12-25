@@ -22,6 +22,9 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 
 /// Register the [`OidcRp`] and [`OidcBffConfig`] as shared `app_data` so the
 /// route handlers can extract them via `web::Data`.
+///
+/// Call it at `App` level: the [`crate::Auth`] extractor answers 500 on any
+/// route that cannot see the config.
 pub fn configure_app_data(
     cfg: &mut web::ServiceConfig,
     oidc_rp: Arc<OidcRp>,

@@ -8,15 +8,44 @@ use crate::session_state::{
     login_at_from_json, CLAIM_KEYS, EMAIL, ISS, LOGIN_AT, LOGIN_AT_FUTURE_SKEW_SECS, NAME, SUB,
 };
 
-/// Ensures the "`OidcBffConfig` missing from app_data" warning is logged only
+/// Ensures the "`OidcBffConfig` missing from app_data" error is logged only
 /// once per process, not on every request — a missing config is a one-time
 /// wiring mistake, not something that should flood logs indefinitely.
-static MISSING_CONFIG_WARNED: Once = Once::new();
+static MISSING_CONFIG_LOGGED: Once = Once::new();
+
+const MISSING_CONFIG_MESSAGE: &str =
+    "Auth extractor: web::Data<OidcBffConfig> not found in app_data, so the absolute \
+     session lifetime cannot be checked; refusing to authenticate (500). Did \
+     configure_app_data() run at App level? This message is logged once per process.";
+
+/// Log `message` at error level the first time it is called with `once`.
+///
+/// `once` is a parameter so tests can pass their own instead of the
+/// process-wide static.
+fn log_error_once(once: &Once, message: &str) {
+    once.call_once(|| log::error!("{message}"));
+}
 
 /// Session-backed authentication extractor.
 ///
 /// Reads the `actix_session::Session` from the request and checks for the
-/// `"sub"` key. Returns [`BffError::Unauthorized`] if absent.
+/// `"sub"` key. Returns [`BffError::Unauthorized`] if absent, or if the session
+/// is past [`crate::OidcBffConfig::max_session_lifetime()`] (which also purges
+/// it).
+///
+/// # Requires the configuration
+///
+/// Call [`crate::configure_app_data`] at `App` level. The extractor needs the
+/// config for the lifetime check and looks it up as exactly
+/// `web::Data<OidcBffConfig>`; a bare `app_data(cfg)` or a
+/// `web::Data<Arc<OidcBffConfig>>` does not match. Without it, a request that
+/// has a session fails with [`BffError::Internal`] (500): the session is left
+/// as it is and the mistake is logged at error level once per process.
+///
+/// A handler taking `Option<Auth>` gets `None` instead of the error, because
+/// that is how actix-web treats any failed extraction.
+///
+/// # Fields
 ///
 /// Standard identity fields (`subject`, `issuer`, `email`, `name`) are always
 /// populated when available. The `claims` map contains any extra claims that
@@ -86,58 +115,54 @@ impl Auth {
         // read. This check is what makes the guarantee hold for every store;
         // the store-side checks are defense-in-depth on top of it.
         //
-        // A missing `OidcBffConfig` in app_data means `configure_app_data()`
-        // was never called — a wiring mistake, not a security signal. We
-        // deliberately do not 401 on that: turning a wiring bug into a total
-        // outage is worse than the (store-side-covered) miss.
-        if let Some(cfg) = req.app_data::<Data<OidcBffConfig>>() {
-            let now = chrono::Utc::now().timestamp();
-            // Read as a raw `serde_json::Value` and resolve it through the
-            // shared `login_at_from_json` helper — `Session::insert` JSON-
-            // encodes an `i64` as a bare number, but `DbSessionStore`
-            // deliberately also tolerates a quoted digit-string, so the
-            // extractor must accept both encodings too. Diverging here would
-            // mean the two enforcement points disagree about which sessions
-            // are alive.
-            let expired = match session.get::<serde_json::Value>(LOGIN_AT) {
-                Ok(Some(value)) => match login_at_from_json(&value) {
-                    Some(login_at) => {
-                        // Reject a `login_at` far in the future (bad/corrupt
-                        // timestamp would otherwise yield an unbounded
-                        // session). The `checked_add` overflow guard below is
-                        // unreachable-by-construction for any positive
-                        // `max_session_lifetime_secs`: overflow would require
-                        // `login_at > i64::MAX - max_session_lifetime_secs`,
-                        // which is always beyond the skew bound above and so
-                        // already rejected by the first condition. Kept as
-                        // defence in depth — do not remove it or assume a
-                        // test can exercise it.
-                        login_at > now + LOGIN_AT_FUTURE_SKEW_SECS
-                            || cfg
-                                .max_session_lifetime_secs()
-                                .checked_add(login_at)
-                                .is_none_or(|deadline| deadline <= now)
-                    }
-                    // Value present but not a bare number or digit-string.
-                    None => true,
-                },
-                // Missing or unparsable `login_at` is treated as expired —
-                // `sub` present without `login_at` is a combination the
-                // session store considers dead (see `DbSessionStore`).
-                _ => true,
-            };
-            if expired {
-                session.purge();
-                return Err(BffError::Unauthorized);
-            }
-        } else {
-            MISSING_CONFIG_WARNED.call_once(|| {
-                log::warn!(
-                    "Auth extractor: OidcBffConfig not found in app_data; skipping the \
-                     absolute session-lifetime check (did configure_app_data() run?). \
-                     This message is logged once per process."
-                );
-            });
+        // Fails closed: without the config the check cannot run, so nobody is
+        // authenticated. It is a 500 rather than a 401 because the server is
+        // misconfigured, and a 401 would send SPAs into a login loop. The
+        // session is not purged, since a redeploy fixes the mistake. The `sub`
+        // check stays first so anonymous requests still get their 401.
+        let Some(cfg) = req.app_data::<Data<OidcBffConfig>>() else {
+            log_error_once(&MISSING_CONFIG_LOGGED, MISSING_CONFIG_MESSAGE);
+            return Err(BffError::Internal);
+        };
+
+        let now = chrono::Utc::now().timestamp();
+        // Read as a raw `serde_json::Value` and resolve it through the
+        // shared `login_at_from_json` helper — `Session::insert` JSON-
+        // encodes an `i64` as a bare number, but `DbSessionStore`
+        // deliberately also tolerates a quoted digit-string, so the
+        // extractor must accept both encodings too. Diverging here would
+        // mean the two enforcement points disagree about which sessions
+        // are alive.
+        let expired = match session.get::<serde_json::Value>(LOGIN_AT) {
+            Ok(Some(value)) => match login_at_from_json(&value) {
+                Some(login_at) => {
+                    // Reject a `login_at` far in the future (bad/corrupt
+                    // timestamp would otherwise yield an unbounded
+                    // session). The `checked_add` overflow guard below is
+                    // unreachable-by-construction for any positive
+                    // `max_session_lifetime_secs`: overflow would require
+                    // `login_at > i64::MAX - max_session_lifetime_secs`,
+                    // which is always beyond the skew bound above and so
+                    // already rejected by the first condition. Kept as
+                    // defence in depth — do not remove it or assume a
+                    // test can exercise it.
+                    login_at > now + LOGIN_AT_FUTURE_SKEW_SECS
+                        || cfg
+                            .max_session_lifetime_secs()
+                            .checked_add(login_at)
+                            .is_none_or(|deadline| deadline <= now)
+                }
+                // Value present but not a bare number or digit-string.
+                None => true,
+            },
+            // Missing or unparsable `login_at` is treated as expired —
+            // `sub` present without `login_at` is a combination the
+            // session store considers dead (see `DbSessionStore`).
+            _ => true,
+        };
+        if expired {
+            session.purge();
+            return Err(BffError::Unauthorized);
         }
 
         let issuer = session.get::<String>(ISS).ok().flatten();
@@ -260,11 +285,21 @@ mod tests {
         );
     }
 
+    /// The missing-`sub` 401 does not depend on the config either way: an
+    /// anonymous request on a correctly wired app gets the same answer.
+    #[test]
+    fn from_request_without_sub_is_unauthorized_with_config() {
+        let req = TestRequest::default()
+            .app_data(Data::new(test_config()))
+            .to_http_request();
+        assert!(matches!(Auth::extract(&req), Err(BffError::Unauthorized)));
+    }
+
     /// When the session contains a `sub` and `serde_json::Value` claims,
     /// the extractor must rehydrate them without double-decoding.
     #[test]
     fn from_request_rehydrates_value_claims() {
-        let req = TestRequest::default().to_http_request();
+        let req = req_with_login_at(chrono::Utc::now().timestamp(), test_config());
         let session = req.get_session();
 
         session.insert(SUB, "user-42").unwrap();
@@ -285,7 +320,7 @@ mod tests {
     /// Standard fields (`issuer`, `email`, `name`) are populated from the session.
     #[test]
     fn from_request_populates_standard_fields() {
-        let req = TestRequest::default().to_http_request();
+        let req = req_with_login_at(chrono::Utc::now().timestamp(), test_config());
         let session = req.get_session();
 
         session.insert(SUB, "user-99").unwrap();
@@ -362,6 +397,10 @@ mod tests {
 
         let result = Auth::extract(&req);
         assert!(matches!(result, Err(BffError::Unauthorized)));
+        assert!(
+            session.get::<String>(SUB).unwrap().is_none(),
+            "session without a login timestamp must be purged"
+        );
     }
 
     /// An unparsable `login_at` (wrong JSON shape) must be treated as expired,
@@ -436,20 +475,161 @@ mod tests {
         assert_eq!(auth.subject, "user-1");
     }
 
-    /// When `OidcBffConfig` is absent from app_data (e.g.
-    /// `configure_app_data()` was never called), extraction must still
-    /// succeed rather than 401 the whole application.
-    #[test]
-    fn missing_config_skips_lifetime_check() {
-        let req = TestRequest::default().to_http_request();
+    // ── Missing configuration: fail closed ──────────────────────────────────
+
+    /// Helper: an otherwise valid authenticated session (fresh `login_at`)
+    /// on whatever `app_data` the caller registered.
+    fn seed_valid_session(req: &HttpRequest) {
         let session = req.get_session();
         session.insert(SUB, "user-1").unwrap();
-        // No LOGIN_AT, no cfg in app_data: the check must be skipped, not
-        // fail because LOGIN_AT is absent.
+        session
+            .insert(LOGIN_AT, chrono::Utc::now().timestamp())
+            .unwrap();
         session.insert(CLAIM_KEYS, Vec::<String>::new()).unwrap();
+    }
 
-        let auth = Auth::extract(&req).expect("extract must succeed with no config wired");
-        assert_eq!(auth.subject, "user-1");
+    /// Without a registered config the lifetime check cannot run, so every
+    /// extraction must fail — and leave the session alone, because the
+    /// operator's mistake is not a reason to log the user out.
+    #[test]
+    fn missing_config_is_internal_and_keeps_the_session() {
+        let req = TestRequest::default().to_http_request();
+        seed_valid_session(&req);
+
+        for attempt in 1..=3 {
+            let result = Auth::extract(&req);
+            assert!(
+                matches!(result, Err(BffError::Internal)),
+                "attempt {attempt}: expected Internal, got: {result:?}"
+            );
+        }
+        let session = req.get_session();
+        assert_eq!(
+            session.get::<String>(SUB).unwrap().as_deref(),
+            Some("user-1")
+        );
+        assert_ne!(session.status(), actix_session::SessionStatus::Purged);
+    }
+
+    /// The log helper emits one `ERROR` line per `Once`, however often it is
+    /// called. Uses a local `Once`: the process-wide one may already have been
+    /// fired by another test, which would let this pass with zero lines.
+    #[test]
+    fn misconfiguration_is_logged_once_at_error_level() {
+        crate::test_support::init_log_capture();
+        let needle = "missing-config-once-4c1e";
+        let once = Once::new();
+        for _ in 0..3 {
+            log_error_once(&once, needle);
+        }
+        assert_eq!(
+            crate::test_support::captured_logs(needle),
+            [format!("ERROR {needle}")]
+        );
+    }
+
+    /// Only `web::Data<OidcBffConfig>` is looked up. Registering the config
+    /// under a neighbouring type is the same misconfiguration.
+    #[test]
+    fn config_registered_under_another_type_is_internal() {
+        let bare = TestRequest::default()
+            .app_data(test_config())
+            .to_http_request();
+        let data_arc = TestRequest::default()
+            .app_data(Data::new(std::sync::Arc::new(test_config())))
+            .to_http_request();
+
+        for (case, req) in [("bare", bare), ("Data<Arc<_>>", data_arc)] {
+            seed_valid_session(&req);
+            let result = Auth::extract(&req);
+            assert!(
+                matches!(result, Err(BffError::Internal)),
+                "{case}: expected Internal, got: {result:?}"
+            );
+        }
+    }
+
+    /// `Option<Auth>` turns the failure into `None`: the handler runs, but
+    /// without an identity. The registered-config half is the control.
+    #[actix_web::test]
+    async fn optional_auth_without_config_is_none() {
+        let req = TestRequest::default().to_http_request();
+        seed_valid_session(&req);
+        assert!(Option::<Auth>::extract(&req).await.unwrap().is_none());
+
+        let req = TestRequest::default()
+            .app_data(Data::new(test_config()))
+            .to_http_request();
+        seed_valid_session(&req);
+        assert!(Option::<Auth>::extract(&req).await.unwrap().is_some());
+    }
+
+    /// The same failure over HTTP, through the real session middleware: a
+    /// detail-free 500, the handler never runs, and the cookie is untouched.
+    #[actix_web::test]
+    async fn missing_config_over_http_is_a_generic_500() {
+        use actix_web::{test as atest, web, App, HttpResponse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let cfg = test_config();
+        let handler_ran = Data::new(AtomicBool::new(false));
+        let app = atest::init_service(
+            App::new()
+                .wrap(crate::session_middleware(
+                    actix_session::storage::CookieSessionStore::default(),
+                    &cfg,
+                ))
+                .app_data(handler_ran.clone())
+                .route(
+                    "/seed",
+                    web::post().to(|req: HttpRequest| async move {
+                        seed_valid_session(&req);
+                        HttpResponse::Ok().finish()
+                    }),
+                )
+                .route(
+                    "/protected",
+                    web::get().to(|_auth: Auth, ran: Data<AtomicBool>| async move {
+                        ran.store(true, Ordering::SeqCst);
+                        HttpResponse::Ok().finish()
+                    }),
+                ),
+        )
+        .await;
+
+        let resp = atest::call_service(&app, TestRequest::post().uri("/seed").to_request()).await;
+        let cookie = resp
+            .response()
+            .cookies()
+            .find(|c| c.name() == cfg.cookie_name())
+            .expect("seeding must issue a session cookie")
+            .into_owned();
+
+        let resp = atest::call_service(
+            &app,
+            TestRequest::get()
+                .uri("/protected")
+                .cookie(cookie)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), 500);
+        assert_eq!(
+            resp.response().cookies().count(),
+            0,
+            "the session cookie must be neither removed nor replaced"
+        );
+        let body: serde_json::Value = atest::read_body_json(resp).await;
+        assert_eq!(
+            body,
+            json!({
+                "type": "about:blank",
+                "title": "Internal Server Error",
+                "status": 500,
+                "detail": "Internal server error",
+            })
+        );
+        assert!(!handler_ran.load(Ordering::SeqCst), "handler must not run");
     }
 
     /// `LOGIN_AT` is present as a raw session key (used only for the

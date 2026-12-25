@@ -10,7 +10,10 @@ use crate::extractor::Auth;
 /// - `200` with `{"sub", "iss", "email", "name"}` — all four fields are
 ///   always present; optional fields (`iss`, `email`, `name`) are `null` when
 ///   the ID token did not carry them.
-/// - `401` — produced by the [`Auth`] extractor when the session has no `sub`.
+/// - `401` — produced by the [`Auth`] extractor when the session has no `sub`
+///   or is past its absolute lifetime.
+/// - `500` — produced by the [`Auth`] extractor when there is a session but
+///   [`crate::configure_app_data`] was not called.
 ///
 /// Tokens and extra claims are intentionally never included; consumers that
 /// need them must read the session server-side.

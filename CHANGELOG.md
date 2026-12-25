@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking: the `Auth` extractor returns a 500 when `OidcBffConfig` is not
+  registered**, instead of authenticating without the absolute session-lifetime
+  check. This also applies to `/auth/me`. The session is kept, and the mistake
+  is logged at error level once per process. Requests without a session still
+  get a 401, and `Option<Auth>` yields `None`. Applications that call
+  `configure_app_data()` at `App` level need no change. The lookup type is
+  exactly `web::Data<OidcBffConfig>`: a bare `app_data(cfg)` or a
+  `web::Data<Arc<OidcBffConfig>>` used to skip the check silently and now fails.
+  Handler tests that extract `Auth` from a request need
+  `.app_data(web::Data::new(cfg))` and a session with a login timestamp, or can
+  construct `Auth` directly (its fields are public).
+
 ## [0.6.0] - 2026-12-11
 
 > **Breaking.** Every `DbSessionStore` user is logged out once. Deploy with a

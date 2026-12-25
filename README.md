@@ -143,11 +143,15 @@ async fn protected(auth: bff::Auth) -> String {
 > **Register `configure_app_data` at `App` level, not inside a `web::scope(..)`.**
 > The `Auth` extractor looks up `OidcBffConfig` in `app_data` to apply the
 > absolute session-lifetime check. When it is not there, the extractor fails
-> **open**: it logs a warning once and skips that check, rather than returning
-> 401. That is deliberate — a wiring mistake should not turn into a total
-> outage — but it means scoping `configure_app_data` narrower than the routes
-> that take `Auth` silently disables the absolute-lifetime bound for every
-> handler outside that scope, with only a single log line to show for it.
+> **closed**: a request with a session gets a 500, the session is kept, and the
+> mistake is logged at error level once per process. (Without a session it is a
+> 401 as usual, and a handler taking `Option<Auth>` sees `None`.) The lookup
+> type is exactly `web::Data<OidcBffConfig>`, which is what `configure_app_data`
+> registers; `app_data(cfg)` or `web::Data<Arc<OidcBffConfig>>` does not match.
+>
+> Handlers that read the session directly instead of taking `Auth` get no
+> lifetime check from the extractor at all, see
+> [Security notes](#security-notes).
 
 > **Warning: `CookieSessionStore` is for local experimentation only.**
 > The quickstart above uses it for brevity, but it is **not** a supported
